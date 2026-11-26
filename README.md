@@ -1,46 +1,17 @@
 # Attribute Charts
 
-A public-ready, zero-runtime-dependency starting point for a Roam Depot extension. The source is modular; the build emits the root Depot files and an identical `deploy/` directory for GitHub Pages.
+Charts `Name::` attribute values across daily pages inside a Roam block. Read-only: it never writes to the graph.
 
-## Start a new extension
-
-1. Create a repository from this GitHub template.
-2. Replace `roam-extension-template`, `Example Extension`, `example-extension`, and the package description.
-3. Replace the example feature and settings while keeping the lifecycle boundary.
-4. Run `npm run check` with Node.js 20 or newer.
-5. Commit the generated root `extension.js`, `extension.css`, and `deploy/` artifacts.
-6. Enable GitHub Pages with **GitHub Actions** as its source.
-
-Never put API keys, graph tokens, private prompts, or graph data in source code. Store user-entered configuration with `extensionAPI.settings`; review whether a setting is suitable for graph sync before using it for sensitive credentials.
-
-If the extension writes `Name::` blocks: scalars are `Name:: tail`; multi-value page edges are a bare `Name::` plus child `[[pages]]` (or a refs-only tail). Never transact `:harc/*` or `:entity/attrs`. Never rewrite `BT_attr*` (owned by roam-auto-attribute) or `Aliases::` comma lists (owned by roam-aliases). See roam-plugin-dev rule 20.
-
-## Commands
-
-```bash
-npm run dev    # initial build, then rebuild src/ changes
-npm run build  # generate root and deploy artifacts
-npm test       # node:test suite
-npm run scan:secrets     # fail on common committed credentials
-npm run verify:generated # compare source with root/Pages artifacts
-npm run check  # build, syntax check, and tests
+```
+{{plot: HRV}}
+{{plot: Sleep 90d num 2 line}}
+{{plot: HRV, RHR 90d line}}
+{{plot: [[Day strain]] 12w bar avg 7 stats}}
 ```
 
-There are no runtime dependencies. The sole build-time dependency is exactly pinned `esbuild`, with its complete dependency graph locked in `package-lock.json`. It bundles `src/extension.js` and legitimate relative modules into one browser ESM file while preserving the default Roam lifecycle export. Browser targeting makes unresolved packages and Node built-ins hard build failures, and an explicit build guard rejects HTTP(S) imports so the published extension is self-contained. The build emits no source map.
+Range is `Nd`, `Nw`, `Nm`, `Ny` or `all`. Kinds are `spark` (default), `line`, `area`, `bar`, `dots`. Other options: `num N`, `avg N`, `pages all`, `in [[Prefix]]`, `stats`, `scale own|shared`. Hover a chart for a readout, click a point to open its source block in the sidebar (Shift-click for the main window), click empty space to refresh. The full syntax is in `docs/spec-v1.md`.
 
-Run `npm ci --ignore-scripts --no-audit --no-fund` once after cloning and whenever the lock changes. The official Depot entry point, `build.sh`, performs that clean locked install itself before building, including when invoked from another working directory. CI and Pages install once and then call the npm checks directly to avoid redundant installs.
-
-The secret scanner covers common Roam, OpenAI, Anthropic, GitHub, Google, AWS, Slack, and private-key formats. Fix a finding rather than suppressing it. For a genuinely synthetic false positive, put `secret-scan: allow RULE-ID -- REASON` on the same or immediately preceding line; the reason must contain at least eight characters and is reported by CI.
-
-## Roam lifecycle
-
-`src/extension.js` exports `{ onload, onunload }` as the default export, as required by Roam. `onload` also returns a cleanup callback. Both paths share one idempotent lifecycle instance, so reloads cannot leave a second active runtime.
-
-Roam automatically removes extension-scoped command palette commands, slash commands, the settings panel, and `extension.css`. `src/lifecycle.js` also explicitly unregisters commands and owns resources Roam does not remove: pull watches, DOM nodes, listeners, observers, timeouts, and intervals. Add every new long-lived resource to this lifecycle.
-
-The settings example follows the current Extension API contract: `get` returns `null` for an unset key, `set` persists a JSON value, and `settings.panel.create` automatically stores switch/input/select controls by row `id`.
-
-Reference: [Roam Depot/Extension API](https://roamdocs.fyi/developer-documentation/roam-depot-extension-api).
+Settings: default range and default kind. One palette command: **Attribute Charts: Refresh all charts**.
 
 ## Install as a Developer Extension
 

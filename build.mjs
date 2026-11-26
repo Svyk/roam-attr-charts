@@ -19,6 +19,7 @@ export async function bundleEntry({
   rootDirectory = defaultRoot,
   entryPoint = "src/extension.js",
   banner = "",
+  version = "",
 } = {}) {
   const result = await esbuild({
     absWorkingDir: resolve(rootDirectory),
@@ -37,6 +38,7 @@ export async function bundleEntry({
     logLevel: "silent",
     plugins: [rejectRemoteImports],
     banner: banner ? { js: banner } : undefined,
+    define: version ? { __RAC_VERSION__: JSON.stringify(version) } : undefined,
   });
   const output = result.outputFiles.find((file) => file.path.endsWith("extension.js"));
   if (!output) throw new Error("esbuild did not emit extension.js");
@@ -45,9 +47,9 @@ export async function bundleEntry({
 
 export async function renderArtifacts(rootDirectory = defaultRoot) {
   const packageMetadata = JSON.parse(await readFile(resolve(rootDirectory, "package.json"), "utf8"));
-  const banner = `/* Example Roam Extension v${packageMetadata.version} | MIT | generated; edit src/ */`;
+  const banner = `/* Attribute Charts v${packageMetadata.version} | MIT | generated; edit src/ */`;
   return {
-    javascript: await bundleEntry({ rootDirectory, banner }),
+    javascript: await bundleEntry({ rootDirectory, banner, version: packageMetadata.version }),
     css: await readFile(resolve(rootDirectory, "src/extension.css"), "utf8"),
   };
 }

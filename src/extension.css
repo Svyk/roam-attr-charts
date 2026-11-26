@@ -1,9 +1,79 @@
 /* Roam injects this stylesheet on load and removes it on unload. */
-:root {
-  --example-extension-accent: var(--roam-color-primary, #106ba3);
-}
+.rm-xparser-default-plot.rac-hidden-button { display: none; }
+.rac-host { display: block; max-width: 100%; }
+.rac-host.rac-host-spark { display: inline-block; vertical-align: middle; }
 
-.example-extension__accent {
-  color: var(--example-extension-accent);
+.rac-root {
+  --rac-c1: #1b9e77;
+  --rac-c2: #d95f02;
+  --rac-c3: #7570b3;
+  --rac-c4: #e7298a;
+  --rac-grid: rgba(128, 128, 128, 0.28);
+  --rac-muted: rgba(100, 100, 100, 0.85);
+  --rac-bg: #fff;
+  --rac-fg: #222;
+  position: relative;
+  display: block;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.3;
+  color: currentColor;
 }
-
+.rac-root.rac-dark {
+  --rac-c1: #66c2a5;
+  --rac-c2: #fc8d62;
+  --rac-c3: #8da0cb;
+  --rac-c4: #e78ac3;
+  --rac-grid: rgba(160, 160, 160, 0.3);
+  --rac-muted: rgba(180, 180, 180, 0.85);
+  --rac-bg: #2b2f33;
+  --rac-fg: #eee;
+}
+.rac-root.rac-spark { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
+.rac-root svg { display: block; overflow: visible; color: inherit; }
+.rac-root .rac-grid { stroke: var(--rac-grid); stroke-width: 1; fill: none; }
+.rac-root .rac-axis, .rac-root .rac-label { fill: var(--rac-muted); font-size: 10px; }
+.rac-root .rac-line, .rac-root .rac-avg { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.rac-root .rac-avg { stroke-width: 2; }
+.rac-root .rac-area { stroke: none; opacity: 0.18; }
+.rac-root .rac-muted { opacity: 0.4; }
+.rac-root .rac-dot, .rac-root .rac-bar { stroke: none; }
+.rac-root .rac-pt { fill: transparent; stroke: none; }
+.rac-root .rac-cross { stroke: currentColor; stroke-width: 1; opacity: 0.45; pointer-events: none; }
+.rac-root .rac-last { fill: currentColor; font-size: 11px; }
+.rac-root .rac-s0 { stroke: var(--rac-c1); fill: var(--rac-c1); }
+.rac-root .rac-s1 { stroke: var(--rac-c2); fill: var(--rac-c2); }
+.rac-root .rac-s2 { stroke: var(--rac-c3); fill: var(--rac-c3); }
+.rac-root .rac-s3 { stroke: var(--rac-c4); fill: var(--rac-c4); }
+.rac-root .rac-line.rac-s0, .rac-root .rac-line.rac-s1, .rac-root .rac-line.rac-s2, .rac-root .rac-line.rac-s3,
+.rac-root .rac-avg.rac-s0, .rac-root .rac-avg.rac-s1, .rac-root .rac-avg.rac-s2, .rac-root .rac-avg.rac-s3 { fill: none; }
+.rac-root text.rac-s0 { fill: var(--rac-c1); stroke: none; }
+.rac-root text.rac-s1 { fill: var(--rac-c2); stroke: none; }
+.rac-root text.rac-s2 { fill: var(--rac-c3); stroke: none; }
+.rac-root text.rac-s3 { fill: var(--rac-c4); stroke: none; }
+.rac-root .rac-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
+.rac-root .rac-leg { cursor: pointer; user-select: none; display: inline-flex; align-items: center; gap: 4px; }
+.rac-root .rac-leg.rac-off { opacity: 0.4; text-decoration: line-through; }
+.rac-root .rac-swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.rac-root .rac-sw0 { background: var(--rac-c1); }
+.rac-root .rac-sw1 { background: var(--rac-c2); }
+.rac-root .rac-sw2 { background: var(--rac-c3); }
+.rac-root .rac-sw3 { background: var(--rac-c4); }
+.rac-root .rac-stats, .rac-root .rac-skipped, .rac-root .rac-note, .rac-root .rac-state { color: var(--rac-muted); }
+.rac-root .rac-stats { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 2px; }
+.rac-root .rac-skipped { margin-top: 2px; cursor: help; }
+.rac-root.rac-spark .rac-skipped { margin: 0; }
+.rac-root .rac-readout {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  padding: 2px 6px;
+  border: 1px solid var(--rac-grid);
+  border-radius: 3px;
+  background: var(--rac-bg);
+  color: var(--rac-fg);
+  white-space: nowrap;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.rac-root .rac-loading { opacity: 0.5; }

@@ -2,6 +2,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import extension from "../src/extension.js";
+import { createFakeDom } from "./helpers/fake-dom.js";
+
+const dom = createFakeDom();
+const saved = {};
+const fakeGlobals = {
+  document: dom.doc,
+  MutationObserver: dom.MutationObserver,
+  roamAlphaAPI: {
+    data: { q: () => [], pull: () => null },
+    util: { pageTitleToDate: () => null },
+    ui: {},
+  },
+};
+test.before(() => {
+  for (const key of Object.keys(fakeGlobals)) {
+    saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value: fakeGlobals[key], configurable: true, writable: true });
+  }
+});
+test.after(() => {
+  for (const key of Object.keys(fakeGlobals)) {
+    if (saved[key]) Object.defineProperty(globalThis, key, saved[key]);
+    else delete globalThis[key];
+  }
+});
 
 function fakeExtensionApi() {
   const values = new Map();
@@ -32,17 +57,20 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
   const api = fakeExtensionApi();
   const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "test" } });
   assert.equal(typeof cleanup, "function");
+  assert.equal(typeof globalThis.__ROAM_ATTR_CHARTS_VERSION, "string");
   await cleanup();
   await extension.onunload();
   await extension.onunload();
 
   assert.equal(api.calls.filter(([name]) => name === "command:add").length, 1);
   assert.equal(api.calls.filter(([name]) => name === "command:remove").length, 1);
-  assert.deepEqual(api.calls.slice(0, 3), [
-    ["setting:set", "include-timestamp", true],
-    ["panel:create", "Example Extension"],
-    ["command:add", "Example Extension: Say hello"],
+  assert.deepEqual(api.calls.slice(0, 4), [
+    ["setting:set", "default-range", "30d"],
+    ["setting:set", "default-kind", "spark"],
+    ["panel:create", "Attribute Charts"],
+    ["command:add", "Attribute Charts: Refresh all charts"],
   ]);
+  assert.equal(globalThis.__ROAM_ATTR_CHARTS_VERSION, undefined);
 });
 
 test("a second load disposes the previous runtime before registering again", async () => {

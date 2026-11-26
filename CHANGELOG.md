@@ -4,16 +4,12 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-08-03
+## [0.1.0] - 2026-11-25
 
 ### Added
 
-- Modular source and deterministic browser-ESM build with exactly pinned esbuild.
-- Root Depot artifacts and matching GitHub Pages output.
-- Idempotent lifecycle helpers for commands, watches, DOM, events, observers, and timers.
-- Verified Roam settings panel example.
-- Node test suite, CI, and GitHub Pages deployment workflow.
-- Node.js 20-compatible build paths and browser-platform dependency enforcement.
-- Build-time rejection of unresolved packages, Node built-ins, and remote imports.
-- Generated-artifact drift enforcement and an automated secret scanner.
-- Immutable GitHub Actions revisions and exact Developer Extension installation guidance.
+- `{{plot: Attr ...}}` renders any `Attr::` value across daily pages (or `pages all`) as spark, line, area, bar or dots charts, up to four series per block.
+- Range, `num N`, `avg N`, `stats`, `scale`, and `in [[Prefix/]]` options; hover crosshair and readout, click to open the source block, legend toggles.
+- Lines break at data gaps; stats and labels use each series' display precision.
+- Roam theme-aware colors, lazy mounting, cached queries, and a Refresh all charts command.
+- Modular source, deterministic build, and Node test suite.
