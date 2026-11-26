@@ -233,17 +233,25 @@ export function renderChart(container, model, spec, { theme, onOpen, onEdit, onE
       const mute = avg.length ? " rac-muted" : "";
       const kind = spark ? "line" : spec.kind;
       const barBase = own ? bottom : Y(Math.max(ys[i].lo, 0));
+      const segs = kind === "line" || kind === "area" ? segmentsByGap(pts) : [];
       if (kind === "area") {
         const base = bottom;
-        const d = segmentsByGap(pts)
+        const d = segs
+          .filter((seg) => seg.length > 1)
           .map((seg) => `${pathFor(seg, X, Y)}L${X(seg[seg.length - 1].t).toFixed(1)} ${base.toFixed(1)}L${X(seg[0].t).toFixed(1)} ${base.toFixed(1)}Z`)
           .join("");
         marks.push(svgEl("path", { class: `rac-area ${cls}${mute}`, d }));
       }
       if (kind === "line" || kind === "area") {
-        marks.push(svgEl("path", { class: `rac-line ${cls}${mute}`, d: pathSegments(pts, X, Y) }));
+        marks.push(svgEl("path", { class: `rac-line ${cls}${mute}`, d: segs.map((seg) => pathFor(seg, X, Y)).join("") }));
         if (!spark && pts.length <= MAX_DOTS) {
           for (const p of pts) marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
+        } else {
+          for (const seg of segs) {
+            if (seg.length !== 1) continue;
+            const p = seg[0];
+            marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: spark ? 1.5 : 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
+          }
         }
       } else if (kind === "bar") {
         for (const p of pts) {

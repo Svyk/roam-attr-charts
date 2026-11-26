@@ -1,6 +1,6 @@
 {
   "name": "roam-attr-charts",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Charts Attr:: values across daily pages inside a Roam block",
   "type": "module",

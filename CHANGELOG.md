@@ -4,6 +4,12 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-26
+
+### Fixed
+
+- A point standing alone between two data gaps is now drawn on line, area and spark charts with more than 60 points.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

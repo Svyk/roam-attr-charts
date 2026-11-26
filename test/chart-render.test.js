@@ -375,3 +375,42 @@ test("popover stays when the pointer leaves, crosshair stays at the pin", () => 
   assert.equal(cross.attrs.visibility, "visible");
   assert.equal(cross.attrs.x1, x);
 });
+
+test("lone point after a gap is drawn", () => {
+  const day = (i) => new Date(2026, 10, 1 + i).getTime();
+  const mk = (n, gap) => {
+    const points = Array.from({ length: n }, (_, i) => ({ t: day(i), date: `d${i}`, value: 30 + (i % 7), raw: "x", uid: `u${i}`, pageUid: "p" }));
+    if (gap) points.push({ t: day(n - 1 + gap), date: "last", value: 50, raw: "50 ms", uid: "ulast", pageUid: "p" });
+    return { name: "W", unit: "ms", missingPage: false, skipped: [], points };
+  };
+  const run = (series, kind) => {
+    const c = box();
+    const model = { series: [series], start: new Date(series.points[0].t), end: new Date(series.points[series.points.length - 1].t), error: null };
+    const h = renderChart(c, model, { kind, avg: null, stats: false, scale: null, range: { kind: "all" } }, { theme });
+    return { root: c.children[0], destroy: () => h.destroy() };
+  };
+
+  const lineRun = run(mk(70, 40), "line");
+  const line = lineRun.root;
+  const dots = byClass(line, "rac-dot");
+  assert.equal(dots.length, 1);
+  const lastPath = byClass(line, "rac-line")[0].attrs.d.split("M").pop();
+  const [mx, my] = lastPath.split(" ").map(Number);
+  assert.equal(Number(dots[0].attrs.cx).toFixed(1), String(mx.toFixed(1)));
+  assert.equal(Number(dots[0].attrs.cy).toFixed(1), String(my.toFixed(1)));
+
+  const area = run(mk(70, 40), "area").root;
+  assert.equal(byClass(area, "rac-dot").length, 1);
+  const zs = (byClass(area, "rac-area")[0].attrs.d.match(/Z/g) || []).length;
+  assert.equal(zs, 1);
+
+  const small = run(mk(30, 40), "line").root;
+  assert.equal(byClass(small, "rac-dot").length, 31);
+
+  const spark = run(mk(70, 40), "spark").root;
+  const sd = byClass(spark, "rac-dot");
+  assert.equal(sd.length, 1);
+  assert.equal(sd[0].attrs.r, "1.5");
+
+  assert.equal(byClass(run(mk(80, 0), "line").root, "rac-dot").length, 0);
+});
