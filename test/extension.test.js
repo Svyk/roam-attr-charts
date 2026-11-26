@@ -10,18 +10,25 @@ const fakeGlobals = {
   document: dom.doc,
   MutationObserver: dom.MutationObserver,
   roamAlphaAPI: {
-    data: { q: () => [], pull: () => null },
+    data: { q: () => [], pull: () => null, block: { addComment: async () => null } },
     util: { pageTitleToDate: () => null },
-    ui: {},
+    ui: {
+      blockContextMenu: {
+        addCommand: async ({ label }) => { globalThis.__menuCalls.push(["add", label]); },
+        removeCommand: ({ label }) => { globalThis.__menuCalls.push(["remove", label]); },
+      },
+    },
   },
 };
 test.before(() => {
+  globalThis.__menuCalls = [];
   for (const key of Object.keys(fakeGlobals)) {
     saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value: fakeGlobals[key], configurable: true, writable: true });
   }
 });
 test.after(() => {
+  delete globalThis.__menuCalls;
   for (const key of Object.keys(fakeGlobals)) {
     if (saved[key]) Object.defineProperty(globalThis, key, saved[key]);
     else delete globalThis[key];
@@ -71,6 +78,10 @@ test("extension exports the Roam lifecycle contract and survives repeated unload
     ["command:add", "Attribute Charts: Refresh all charts"],
   ]);
   assert.equal(globalThis.__ROAM_ATTR_CHARTS_VERSION, undefined);
+  assert.deepEqual(globalThis.__menuCalls, [
+    ["add", "Attribute Charts: Insert chart"],
+    ["remove", "Attribute Charts: Insert chart"],
+  ]);
 });
 
 test("a second load disposes the previous runtime before registering again", async () => {

@@ -39,8 +39,8 @@ test("build emits deterministic, matching browser ESM artifacts with a default e
   assert.match(rootJs, /export\s*\{[\s\S]*default/);
   const rebuilt = await bundleEntry({
     rootDirectory: rootPath,
-    banner: "/* Attribute Charts v0.1.0 | MIT | generated; edit src/ */",
-    version: "0.1.0",
+    banner: "/* Attribute Charts v0.2.0 | MIT | generated; edit src/ */",
+    version: "0.2.0",
   });
   assert.equal(rebuilt, rootJs);
 

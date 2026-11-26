@@ -1,4 +1,6 @@
 import { createLifecycle } from "./lifecycle.js";
+import { createAttrIndex } from "./data/attrs.js";
+import { createComments } from "./data/comments.js";
 import { createLoader } from "./data/load.js";
 import { startMount } from "./mount.js";
 import { createSettingsPanel, getChartDefaults, initializeSettings } from "./settings.js";
@@ -26,13 +28,19 @@ export async function onload({ extensionAPI }) {
       : (query, ...inputs) => roam.data.q(query, ...inputs);
     const loader = createLoader({ q, pageTitleToDate: roam.util.pageTitleToDate });
 
+    const attrIndex = createAttrIndex({ q });
+    const comments = createComments({ q, addComment: (args) => roam.data.block.addComment(args) });
+
     const mount = startMount({
       api: roam,
       loader,
+      attrIndex,
+      comments,
       getDefaults: () => getChartDefaults(extensionAPI),
       lifecycle,
     });
     lifecycle.add(mount.unmountAll);
+    await mount.ready;
 
     await lifecycle.command(extensionAPI.ui.commandPalette, {
       label: COMMAND_LABEL,

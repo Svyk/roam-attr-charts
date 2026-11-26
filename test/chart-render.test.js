@@ -2,77 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { renderChart } from "../src/chart/render.js";
+import { createChartDom } from "./helpers/fake-dom-chart.js";
 
-class Node {
-  constructor(tagName, doc) {
-    this.tagName = tagName;
-    this.ownerDocument = doc;
-    this.attrs = {};
-    this.children = [];
-    this.parentNode = null;
-    this.listeners = [];
-    this.style = { setProperty() {} };
-    this._text = "";
-  }
-  setAttribute(k, v) {
-    this.attrs[k] = String(v);
-  }
-  getAttribute(k) {
-    return k in this.attrs ? this.attrs[k] : null;
-  }
-  appendChild(c) {
-    if (c.parentNode) c.parentNode.removeChild(c);
-    c.parentNode = this;
-    this.children.push(c);
-    return c;
-  }
-  removeChild(c) {
-    this.children = this.children.filter((x) => x !== c);
-    c.parentNode = null;
-    return c;
-  }
-  get firstChild() {
-    return this.children[0] || null;
-  }
-  set textContent(v) {
-    this._text = String(v);
-  }
-  get textContent() {
-    return this._text + this.children.map((c) => c.textContent).join("");
-  }
-  addEventListener(type, fn) {
-    this.listeners.push({ type, fn });
-  }
-  removeEventListener(type, fn) {
-    this.listeners = this.listeners.filter((l) => l.type !== type || l.fn !== fn);
-  }
-  getBoundingClientRect() {
-    return { left: 0, top: 0 };
-  }
-  fire(type, ev = {}) {
-    for (const l of this.listeners.filter((x) => x.type === type)) l.fn({ target: this, ...ev });
-  }
-}
-
-const doc = {
-  createElement: (t) => new Node(t, doc),
-  createElementNS: (_ns, t) => new Node(t, doc),
-};
-
-function walk(n, out = []) {
-  out.push(n);
-  n.children.forEach((c) => walk(c, out));
-  return out;
-}
-const cls = (n) => (n.attrs.class || "").split(" ");
-const byClass = (root, c) => walk(root).filter((n) => cls(n).includes(c));
-const countListeners = (root) => walk(root).reduce((n, x) => n + x.listeners.length, 0);
-
-function box(width = 400) {
-  const c = new Node("div", doc);
-  c.clientWidth = width;
-  return c;
-}
+const { doc, walk, cls, byClass, countListeners, box } = createChartDom();
 
 const DAY = 86400000;
 const T0 = new Date(2026, 10, 1).getTime();
@@ -117,22 +49,23 @@ test("no dots past 60 points", () => {
   assert.equal(byClass(c, "rac-dot").length, 0);
 });
 
-test("spark has last value, point titles and no listeners", () => {
+test("spark has last value, point titles and only click-shield listeners", () => {
   const c = box();
   renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("spark"), { theme });
   const root = c.children[0];
-  assert.equal(countListeners(root), 0);
+  assert.deepEqual(root.listeners.map((l) => l.type).sort(), ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerup"]);
   assert.equal(byClass(root, "rac-last")[0].textContent, "39 ms");
   const pt = byClass(root, "rac-pt")[0];
   assert.match(pt.children[0].textContent, /Nov 1, 2026 · 30 ms/);
 });
 
-test("non-spark attaches only pointermove, pointerleave, click on the root", () => {
+test("non-spark attaches pointer, click and shield listeners on the root only", () => {
   const c = box();
   renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme });
   const root = c.children[0];
-  assert.deepEqual(root.listeners.map((l) => l.type).sort(), ["click", "pointerleave", "pointermove"]);
-  assert.equal(countListeners(root), 3);
+  assert.deepEqual(root.listeners.map((l) => l.type).sort(), ["click", "dblclick", "mousedown", "mouseup", "pointerdown", "pointerleave", "pointermove", "pointerup"]);
+  assert.equal(countListeners(root), 8);
+  assert.equal(doc.listeners.length, 0);
 });
 
 test("states: loading, empty, single, skipped, missing, error", () => {
@@ -224,35 +157,6 @@ test("hover snaps to nearest date and readout lists every series", () => {
   assert.equal(cross.attrs.visibility, "hidden");
 });
 
-test("click anywhere in the plot opens the hovered point, shift opens main", () => {
-  const model = mkModel([mkSeries("HRV", vals), mkSeries("RHR", vals.map((v) => v + 20), { unit: "bpm" })]);
-  const c = box(400);
-  const opened = [];
-  let refreshed = 0;
-  renderChart(c, model, spec("line"), { theme, onOpen: (uid, o) => opened.push([uid, o]), onRefresh: () => refreshed++ });
-  const root = c.children[0];
-  const x = 40 + (316 / 9) * 3 + 2;
-  root.fire("click", { clientX: x, clientY: 30, shiftKey: false });
-  root.fire("click", { clientX: x, clientY: 120, shiftKey: true });
-  assert.deepEqual(opened, [["HRV-3", { main: false }], ["HRV-3", { main: true }]]);
-  root.fire("click", { clientX: 5, clientY: 30 });
-  root.fire("click", { clientX: x, clientY: 158 });
-  assert.equal(opened.length, 2);
-  assert.equal(refreshed, 0);
-});
-
-test("click uses the first visible series with a point on that date", () => {
-  const model = mkModel([mkSeries("HRV", vals), mkSeries("RHR", vals.map((v) => v + 20), { unit: "bpm" })]);
-  const c = box(400);
-  const opened = [];
-  renderChart(c, model, spec("line"), { theme, onOpen: (uid) => opened.push(uid) });
-  const root = c.children[0];
-  const name = walk(root).find((n) => n.attrs["data-rac-series"] === "0" && n.tagName === "span" && n.textContent === "HRV");
-  root.fire("click", { target: name });
-  root.fire("click", { clientX: 40 + (316 / 9) * 3, clientY: 30 });
-  assert.deepEqual(opened, ["RHR-3"]);
-});
-
 test("line breaks at data gaps", () => {
   const model = mkModel([mkSeries("HRV", vals)]);
   model.series[0].points = model.series[0].points.filter((_, i) => i !== 4 && i !== 5 && i !== 6);
@@ -323,4 +227,151 @@ test("dark theme sets the modifier class", () => {
   const c = box();
   renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme: { ...theme, dark: true } });
   assert.ok(cls(c.children[0]).includes("rac-dark"));
+});
+
+const two = () => mkModel([mkSeries("HRV", vals), mkSeries("RHR", vals.map((v) => v + 20), { unit: "bpm" })]);
+const xTwo = (i, d = 2) => 40 + (316 / 9) * i + d;
+const note = (uid, text, time = 1) => ({ uid: `r-${uid}`, text, time });
+const shield = ["mousedown", "mouseup", "pointerdown", "pointerup", "click", "dblclick"];
+
+test("toolbar buttons call their callbacks and are absent without them", () => {
+  const c = box();
+  const calls = [];
+  renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme, onEdit: () => calls.push("edit"), onEditText: () => calls.push("text"), onRefresh: () => calls.push("refresh") });
+  const root = c.children[0];
+  const btns = byClass(root, "rac-tool");
+  assert.deepEqual(btns.map((b) => b.attrs["aria-label"]), ["Edit chart", "Edit text", "Refresh"]);
+  assert.ok(btns.every((b) => b.attrs.type === "button" && b.attrs.title === b.attrs["aria-label"]));
+  btns.forEach((b) => b.fire("click", {}));
+  assert.deepEqual(calls, ["edit", "text", "refresh"]);
+
+  const d = box();
+  renderChart(d, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme, onRefresh: () => {} });
+  assert.deepEqual(byClass(d, "rac-tool").map((b) => b.attrs["aria-label"]), ["Refresh"]);
+  const e = box();
+  renderChart(e, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme });
+  assert.equal(byClass(e, "rac-tools").length, 0);
+});
+
+test("toolbar survives update and error states", () => {
+  const c = box();
+  const h = renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme, onEdit: () => {} });
+  h.update(mkModel([mkSeries("HRV", vals)]));
+  assert.equal(byClass(c, "rac-tools").length, 1);
+  const err = console.error;
+  console.error = () => {};
+  h.update({ series: [], start: null, end: new Date(), error: "boom" });
+  console.error = err;
+  assert.equal(byClass(c, "rac-tools").length, 1);
+});
+
+test("spark gets one small Edit chart button after its value", () => {
+  const c = box();
+  let n = 0;
+  renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("spark"), { theme, onEdit: () => n++, onRefresh: () => {} });
+  const root = c.children[0];
+  assert.equal(byClass(root, "rac-tools").length, 0);
+  const btns = byClass(root, "rac-tool");
+  assert.equal(btns.length, 1);
+  assert.equal(btns[0].attrs["aria-label"], "Edit chart");
+  assert.equal(root.children.indexOf(btns[0]), root.children.indexOf(byClass(root, "rac-last")[0]) + 1);
+  btns[0].fire("click", {});
+  assert.equal(n, 1);
+  assert.equal(byClass(root, "rac-note").length, 0);
+});
+
+test("comment marks appear only for commented uids, per kind", () => {
+  const comments = new Map([["HRV-2", [note("a", "x")]], ["HRV-5", [note("b", "y")]], ["RHR-1", []]]);
+  const count = (kind, map = comments) => {
+    const c = box();
+    renderChart(c, mkModel([mkSeries("HRV", vals)]), spec(kind), { theme, comments: map });
+    return byClass(c, "rac-note");
+  };
+  for (const kind of ["line", "area", "dots"]) {
+    const m = count(kind);
+    assert.equal(m.length, 2, kind);
+    assert.ok(m.every((n) => n.tagName === "circle" && n.attrs.r === "5" && cls(n).includes("rac-s0")));
+  }
+  const bars = count("bar");
+  assert.equal(bars.length, 2);
+  assert.ok(bars.every((n) => n.attrs.r === "3"));
+  assert.equal(count("line", new Map()).length, 0);
+  assert.equal(count("spark").length, 0);
+});
+
+test("bar mark sits 6px above its bar", () => {
+  const c = box();
+  renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("bar"), { theme, comments: new Map([["HRV-3", [note("a", "x")]]]) });
+  const bar = byClass(c, "rac-bar")[3];
+  const mark = byClass(c, "rac-note")[0];
+  assert.equal(Number(mark.attrs.cy), Number(bar.attrs.y) - 6);
+  assert.equal(Number(mark.attrs.cx), Number(bar.attrs.x) + Number(bar.attrs.width) / 2);
+});
+
+test("setComments redraws marks", () => {
+  const c = box();
+  const h = renderChart(c, mkModel([mkSeries("HRV", vals)]), spec("line"), { theme });
+  assert.equal(byClass(c, "rac-note").length, 0);
+  h.setComments(new Map([["HRV-0", [note("a", "x")]]]));
+  assert.equal(byClass(c, "rac-note").length, 1);
+  h.setComments(new Map());
+  assert.equal(byClass(c, "rac-note").length, 0);
+});
+
+test("readout second line shows the newest reply cut at 80 characters", () => {
+  const long = "x".repeat(120);
+  const comments = new Map([["HRV-2", [note("a", "old", 1), note("b", long, 2)]], ["RHR-2", [note("c", "mid", 1.5)]]]);
+  const c = box();
+  renderChart(c, two(), spec("line"), { theme, comments });
+  const root = c.children[0];
+  root.fire("pointermove", { clientX: xTwo(2), clientY: 50 });
+  const line = byClass(root, "rac-readout-line")[0];
+  const nt = byClass(root, "rac-readout-note")[0];
+  assert.equal(line.textContent, "Nov 3 · HRV 28 ms · RHR 48 bpm");
+  assert.equal(nt.textContent.length, 80);
+  assert.ok(nt.textContent.startsWith("xxxx"));
+  assert.equal(nt.style.display, "block");
+  root.fire("pointermove", { clientX: xTwo(4), clientY: 50 });
+  assert.equal(nt.textContent, "");
+  assert.equal(nt.style.display, "none");
+});
+
+test("root shields mouse and pointer events with stopPropagation only", () => {
+  for (const kind of ["line", "spark"]) {
+    const c = box();
+    renderChart(c, mkModel([mkSeries("HRV", vals)]), spec(kind), { theme });
+    const reached = [];
+    shield.forEach((t) => c.addEventListener(t, () => reached.push(t)));
+    const root = c.children[0];
+    for (const t of shield) {
+      const e = root.fire(t, { clientX: 5, clientY: 5 });
+      assert.equal(e.stopped, true, `${kind} ${t}`);
+      assert.equal(e.prevented, undefined);
+    }
+    assert.deepEqual(reached, []);
+  }
+});
+
+test("click pins the popover instead of calling onOpen", () => {
+  const c = box();
+  const opened = [];
+  renderChart(c, two(), spec("line"), { theme, onOpen: (uid, o) => opened.push([uid, o]) });
+  const root = c.children[0];
+  root.fire("click", { clientX: xTwo(3), clientY: 30 });
+  assert.equal(opened.length, 0);
+  assert.equal(byClass(root, "rac-pop").length, 1);
+  assert.equal(byClass(root, "rac-cross")[0].attrs.visibility, "visible");
+});
+
+test("popover stays when the pointer leaves, crosshair stays at the pin", () => {
+  const c = box();
+  renderChart(c, two(), spec("line"), { theme });
+  const root = c.children[0];
+  root.fire("click", { clientX: xTwo(3), clientY: 30 });
+  const x = byClass(root, "rac-cross")[0].attrs.x1;
+  root.fire("pointermove", { clientX: xTwo(6), clientY: 30 });
+  root.fire("pointerleave", {});
+  const cross = byClass(root, "rac-cross")[0];
+  assert.equal(cross.attrs.visibility, "visible");
+  assert.equal(cross.attrs.x1, x);
 });

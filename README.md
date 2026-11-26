@@ -1,15 +1,40 @@
 # Attribute Charts
 
-Charts `Name::` attribute values across daily pages inside a Roam block. Read-only: it never writes to the graph.
+Charts `Name::` attribute values across daily pages inside a Roam block. Build a chart with a form, or type the macro.
 
 ```
+{{plot}}
 {{plot: HRV}}
 {{plot: Sleep 90d num 2 line}}
 {{plot: HRV, RHR 90d line}}
 {{plot: [[Day strain]] 12w bar avg 7 stats}}
 ```
 
-Range is `Nd`, `Nw`, `Nm`, `Ny` or `all`. Kinds are `spark` (default), `line`, `area`, `bar`, `dots`. Other options: `num N`, `avg N`, `pages all`, `in [[Prefix]]`, `stats`, `scale own|shared`. Hover a chart for a readout, click a point to open its source block in the sidebar (Shift-click for the main window), click empty space to refresh. The full syntax is in `docs/spec-v1.md`.
+Range is `Nd`, `Nw`, `Nm`, `Ny` or `all`. Kinds are `spark` (default), `line`, `area`, `bar`, `dots`. Other options: `num N`, `avg N`, `pages all`, `in [[Prefix]]`, `stats`, `scale own|shared`. The full syntax is in `docs/spec-v1.md`; the 0.2 additions are in `docs/spec-v2.md`.
+
+## Builder
+
+An empty macro (`{{plot}}`, `{{plot:}}` or `{{[[plot]]}}`) opens the builder. Pick up to four attributes (the list shows how many numeric values each has), a range, a type and the options. The preview is the real chart. Done rewrites the macro in the same block; Cancel leaves the block alone. A macro with a syntax error shows its message and an **Edit chart** button that opens the builder.
+
+Attribute names are case sensitive: `weight` and `Weight` are different attributes and chart separately.
+
+Right-click a block bullet and choose **Plugins → Attribute Charts: Insert chart**. An empty block becomes `{{plot}}`; any other block gets a new `{{plot}}` block below it.
+
+## Toolbar
+
+Hover a chart to show three buttons at the top right: **Edit chart** (opens the builder with the chart's settings), **Edit text** (puts the cursor in the block's raw text) and **Refresh**. A spark has an Edit chart button after its value. Clicking a chart no longer opens a sidebar or edit mode.
+
+## Comments
+
+Click inside a chart to pin a popover for that date. It lists each visible series with its value and an **Open** button (sidebar; Shift-click for the main window). Type in the box and press Enter to add a native Roam comment on that point's block. With two or more series, click a series name to choose which block the comment goes on. Points that have comments get a ring; the hover readout shows the newest comment.
+
+## What it writes
+
+It reads only. It writes in three cases, each started by you:
+
+- Done in the builder rewrites the `{{plot}}` macro inside its own block. The rest of the block text is untouched.
+- Sending a comment in the popover adds a comment through Roam's own comment API.
+- **Insert chart** in the block menu fills an empty block or creates a new `{{plot}}` block.
 
 Settings: default range and default kind. One palette command: **Attribute Charts: Refresh all charts**.
 

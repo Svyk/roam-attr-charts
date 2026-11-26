@@ -1,3 +1,4 @@
+import { createPopover } from "./popover.js";
 import { niceTicks, xScale, nearestIndex, trailingMean, stats, segmentsByGap, decimals } from "./scale.js";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -16,9 +17,17 @@ const shortDate = (t) => {
   return `${MON[d.getMonth()]} ${d.getDate()}`;
 };
 const longDate = (t) => `${shortDate(t)}, ${new Date(t).getFullYear()}`;
+const NOTE_MAX = 80;
+const STOPPED = ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick"];
+const ICONS = {
+  edit: "M2.5 13.5l.5-3 7-7 2.5 2.5-7 7zM9 5l2.5 2.5",
+  text: "M3 4h10M8 4v9",
+  refresh: "M13 8a5 5 0 11-1.6-3.7M13 2.5V5h-2.5",
+};
+const cut = (t) => (t.length > NOTE_MAX ? `${t.slice(0, NOTE_MAX - 1)}…` : t);
 const rangeLabel = (spec) => (spec && spec.range && spec.range.kind === "days" ? ` in last ${spec.range.days}d` : "");
 
-export function renderChart(container, model, spec, { theme, onOpen } = {}) {
+export function renderChart(container, model, spec, { theme, onOpen, onEdit, onEditText, onRefresh, onComment, comments } = {}) {
   const doc = container.ownerDocument || globalThis.document;
   const root = doc.createElement("div");
   const hidden = new Set();
@@ -29,6 +38,9 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
   let observer = null;
   let loggedError = false;
   let destroyed = false;
+  let notes = comments || new Map();
+  let pinned = null;
+  let toolsEl = null;
   const spark = spec.kind === "spark";
 
   const svgEl = (name, attrs = {}, kids = []) => {
@@ -49,9 +61,48 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
     n.appendChild(t);
     return n;
   };
+  const repliesOf = (uid) => (notes && notes.get && notes.get(uid)) || [];
   const clear = () => {
-    while (root.firstChild) root.removeChild(root.firstChild);
+    const keep = pop.node();
+    const doomed = [];
+    for (let n = root.firstChild; n; n = n.nextSibling) if (n !== keep) doomed.push(n);
+    doomed.forEach((n) => root.removeChild(n));
+    toolsEl = null;
   };
+  const resetCross = () => {
+    if (geo) geo.cross.setAttribute("visibility", "hidden");
+  };
+  const pop = createPopover(root, {
+    onOpen,
+    onComment,
+    onClose: () => {
+      pinned = null;
+      resetCross();
+    },
+  });
+
+  function toolButton(act, label, cls) {
+    const b = doc.createElement("button");
+    b.setAttribute("type", "button");
+    b.setAttribute("class", `rac-tool ${cls || ""}`.trim());
+    b.setAttribute("data-rac-act", act);
+    b.setAttribute("title", label);
+    b.setAttribute("aria-label", label);
+    const icon = svgEl("svg", { class: "rac-icon", width: 14, height: 14, viewBox: "0 0 16 16", "aria-hidden": "true" }, [
+      svgEl("path", { d: ICONS[act === "edit" ? "edit" : act === "text" ? "text" : "refresh"], fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" }),
+    ]);
+    b.appendChild(icon);
+    return b;
+  }
+
+  function tools() {
+    if (spark || toolsEl || !(onEdit || onEditText || onRefresh)) return;
+    toolsEl = htmlEl("rac-tools");
+    if (onEdit) toolsEl.appendChild(toolButton("edit", "Edit chart"));
+    if (onEditText) toolsEl.appendChild(toolButton("text", "Edit text"));
+    if (onRefresh) toolsEl.appendChild(toolButton("refresh", "Refresh"));
+    root.appendChild(toolsEl);
+  }
 
   function applyTheme() {
     root.setAttribute("class", `rac-root${spark ? " rac-spark" : ""}${theme && theme.dark ? " rac-dark" : ""}`);
@@ -81,6 +132,7 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
   }
 
   function showError(err) {
+    pop.close();
     clear();
     geo = null;
     const msg = err && err.message ? err.message : String(err);
@@ -91,6 +143,7 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       } catch {}
     }
     textState("plot: error", msg);
+    tools();
   }
 
   function pathFor(pts, X, Y) {
@@ -179,6 +232,7 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       const avg = spec.avg ? trailingMean(pts, spec.avg) : [];
       const mute = avg.length ? " rac-muted" : "";
       const kind = spark ? "line" : spec.kind;
+      const barBase = own ? bottom : Y(Math.max(ys[i].lo, 0));
       if (kind === "area") {
         const base = bottom;
         const d = segmentsByGap(pts)
@@ -192,15 +246,24 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
           for (const p of pts) marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
         }
       } else if (kind === "bar") {
-        const base = own ? bottom : Y(Math.max(ys[i].lo, 0));
         for (const p of pts) {
           const y = Y(p.value);
-          marks.push(titled(svgEl("rect", { class: `rac-bar ${cls}${mute}`, x: X(p.t) - (bw * nBar) / 2 + i * bw, y: Math.min(y, base), width: bw, height: Math.max(1, Math.abs(base - y)) }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
+          marks.push(titled(svgEl("rect", { class: `rac-bar ${cls}${mute}`, x: X(p.t) - (bw * nBar) / 2 + i * bw, y: Math.min(y, barBase), width: bw, height: Math.max(1, Math.abs(barBase - y)) }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
         }
       } else if (kind === "dots") {
         for (const p of pts) marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: 3 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
       }
       if (avg.length) marks.push(svgEl("path", { class: `rac-avg ${cls}`, d: pathSegments(avg, X, Y) }));
+      if (!spark) {
+        for (const p of pts) {
+          if (!repliesOf(p.uid).length) continue;
+          marks.push(
+            kind === "bar"
+              ? svgEl("circle", { class: `rac-note ${cls}`, cx: X(p.t) - (bw * nBar) / 2 + i * bw + bw / 2, cy: Math.min(Y(p.value), barBase) - 6, r: 3 })
+              : svgEl("circle", { class: `rac-note ${cls}`, cx: X(p.t), cy: Y(p.value), r: 5 }),
+          );
+        }
+      }
       if (spark) {
         for (const p of pts) marks.push(titled(svgEl("circle", { class: "rac-pt", cx: X(p.t), cy: Y(p.value), r: 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
       }
@@ -227,9 +290,15 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       l.setAttribute("class", "rac-last");
       l.textContent = lastText;
       root.appendChild(l);
+      if (onEdit) root.appendChild(toolButton("edit", "Edit chart", "rac-tool-spark"));
     }
     if (!spark) {
-      const ro = htmlEl("rac-readout", "");
+      const ro = htmlEl("rac-readout");
+      geo.line = htmlEl("rac-readout-line", "");
+      geo.note = htmlEl("rac-readout-note", "");
+      geo.note.style.display = "none";
+      ro.appendChild(geo.line);
+      ro.appendChild(geo.note);
       ro.style.display = "none";
       root.appendChild(ro);
       geo.readout = ro;
@@ -277,6 +346,7 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       if (!current) {
         const f = frame(spark ? SPARK_W : Math.max(120, width || container.clientWidth || 320), spark ? SPARK_H : H, "rac-loading");
         root.appendChild(f);
+        pop.close();
         return;
       }
       if (current.error) return showError(current.error);
@@ -284,7 +354,11 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       const real = all.filter((s) => !s.missingPage);
       const names = all.map((s) => s.name).join(", ");
       const missing = all.filter((s) => s.missingPage);
-      if (!real.length) return textState(missing.map((s) => `plot: no page [[${s.name}]]`).join(" · ") || `${names} · no values${rangeLabel(spec)}`);
+      if (!real.length) {
+        textState(missing.map((s) => `plot: no page [[${s.name}]]`).join(" · ") || `${names} · no values${rangeLabel(spec)}`);
+        tools();
+        return pop.close();
+      }
       const vis = real.filter((s) => !hidden.has(all.indexOf(s)) && s.points.length);
       const total = real.reduce((n, s) => n + s.points.length, 0);
       if (!total) {
@@ -304,6 +378,8 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       }
       missing.forEach((s) => textState(`plot: no page [[${s.name}]]`));
       skippedNote(real);
+      tools();
+      syncPop();
     } catch (err) {
       showError(err);
     }
@@ -324,41 +400,91 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
     return best;
   }
 
-  function moveHover(ev) {
-    if (!geo) return;
-    const t = snap(localX(ev));
-    if (t === null) return;
+  function rowsAt(t) {
     const rows = [];
     geo.vis.forEach((s) => {
       const i = nearestIndex(s.points, t);
       if (i >= 0 && s.points[i].t === t) rows.push({ s, p: s.points[i] });
     });
-    hover = rows;
-    const x = geo.X(t);
+    return rows;
+  }
+
+  function placeCross(x) {
     geo.cross.setAttribute("x1", String(x));
     geo.cross.setAttribute("x2", String(x));
     geo.cross.setAttribute("visibility", "visible");
-    geo.readout.textContent = [shortDate(t), ...rows.map((r) => `${r.s.name} ${withUnit(r.p.value, r.s.unit, prec(r.s))}`)].join(" · ");
+  }
+
+  function moveHover(ev) {
+    if (!geo) return;
+    const box = pop.node();
+    for (let n = ev.target; box && n && n !== root; n = n.parentNode) {
+      if (n === box) return leaveHover();
+    }
+    const t = snap(localX(ev));
+    if (t === null) return;
+    const rows = rowsAt(t);
+    hover = rows;
+    const x = geo.X(t);
+    placeCross(x);
+    geo.line.textContent = [shortDate(t), ...rows.map((r) => `${r.s.name} ${withUnit(r.p.value, r.s.unit, prec(r.s))}`)].join(" · ");
+    const newest = rows.flatMap((r) => repliesOf(r.p.uid)).reduce((a, b) => (a && (a.time || 0) > (b.time || 0) ? a : b), null);
+    geo.note.textContent = newest ? cut(newest.text) : "";
+    geo.note.style.display = newest ? "block" : "none";
     geo.readout.style.display = "block";
-    geo.readout.style.left = `${Math.max(0, Math.min(x + 8, geo.W - 140))}px`;
+    const reserve = (geo.readout.offsetWidth || 140) + (toolsEl ? 96 : 0);
+    geo.readout.style.left = `${Math.max(0, Math.min(x + 8, geo.W - reserve))}px`;
   }
 
   function leaveHover() {
     if (!geo) return;
     hover = null;
-    geo.cross.setAttribute("visibility", "hidden");
+    if (pinned === null) resetCross();
+    else placeCross(geo.X(pinned));
     geo.readout.style.display = "none";
   }
 
-  function within(el, cls) {
+  function syncPop() {
+    if (pinned === null) return;
+    const rows = geo ? rowsAt(pinned) : [];
+    if (!rows.length) return pop.close();
+    const x = geo.X(pinned);
+    placeCross(x);
+    const w = Math.min(260, geo.W - 8);
+    const left = x + 10 + w <= geo.W ? x + 10 : x - 10 - w;
+    pop.show({
+      date: longDate(pinned),
+      left: Math.max(0, Math.min(left, geo.W - w)),
+      top: geo.top,
+      width: w,
+      rows: rows.map((r) => ({
+        key: current.series.indexOf(r.s),
+        name: r.s.name,
+        value: withUnit(r.p.value, r.s.unit, prec(r.s)),
+        uid: r.p.uid,
+        replies: repliesOf(r.p.uid).map((c) => c.text),
+      })),
+    });
+  }
+
+  function actionOf(el) {
     for (; el && el !== root; el = el.parentNode) {
-      if (el.getAttribute && el.getAttribute("class") && el.getAttribute("class").split(" ").includes(cls)) return true;
+      const v = el.getAttribute && el.getAttribute("data-rac-act");
+      if (v) return v;
     }
-    return false;
+    return null;
   }
 
   function onClick(ev) {
+    ev.stopPropagation();
     try {
+      const act = actionOf(ev.target);
+      if (act) {
+        const fn = { edit: onEdit, text: onEditText, refresh: onRefresh }[act];
+        if (fn) fn();
+        return;
+      }
+      if (spark) return;
       for (let el = ev.target; el && el !== root; el = el.parentNode) {
         const id = el.getAttribute && el.getAttribute("data-rac-series");
         if (id !== null && id !== undefined && id !== "") {
@@ -370,35 +496,29 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
         }
       }
       if (!geo) return;
-      if (within(ev.target, "rac-readout")) {
-        if (hover && hover.length && onOpen) onOpen(hover[0].p.uid, { main: !!ev.shiftKey });
-        return;
-      }
       const r = geo.svg.getBoundingClientRect();
       const x = ev.clientX - r.left;
       const y = ev.clientY - r.top;
-      if (x < geo.x0 || x > geo.x1 || y < geo.top || y > geo.bottom) return;
+      if (x < geo.x0 || x > geo.x1 || y < geo.top || y > geo.bottom) return pop.close();
       const t = snap(x);
       if (t === null) return;
-      for (const s of geo.vis) {
-        const i = nearestIndex(s.points, t);
-        if (i >= 0 && s.points[i].t === t) {
-          if (onOpen) onOpen(s.points[i].uid, { main: !!ev.shiftKey });
-          return;
-        }
-      }
+      pinned = t;
+      syncPop();
     } catch (err) {
       showError(err);
     }
   }
 
+  const stop = (ev) => ev.stopPropagation();
+
   applyTheme();
   container.appendChild(root);
   width = container.clientWidth || 0;
+  STOPPED.forEach((t) => root.addEventListener(t, stop));
+  root.addEventListener("click", onClick);
   if (!spark) {
     root.addEventListener("pointermove", moveHover, { passive: true });
     root.addEventListener("pointerleave", leaveHover, { passive: true });
-    root.addEventListener("click", onClick);
   }
   draw();
   if (typeof ResizeObserver !== "undefined" && !spark) {
@@ -419,13 +539,20 @@ export function renderChart(container, model, spec, { theme, onOpen } = {}) {
       width = container.clientWidth || width;
       draw();
     },
+    setComments(map) {
+      if (destroyed) return;
+      notes = map || new Map();
+      draw();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       if (observer) observer.disconnect();
+      pop.destroy();
       root.removeEventListener("pointermove", moveHover);
       root.removeEventListener("pointerleave", leaveHover);
       root.removeEventListener("click", onClick);
+      STOPPED.forEach((t) => root.removeEventListener(t, stop));
       if (root.parentNode) root.parentNode.removeChild(root);
       clear();
     },

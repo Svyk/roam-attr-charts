@@ -1,4 +1,4 @@
-/* Attribute Charts v0.1.0 | MIT | generated; edit src/ */
+/* Attribute Charts v0.2.0 | MIT | generated; edit src/ */
 
 // src/lifecycle.js
 function isPromiseLike(value) {
@@ -83,6 +83,132 @@ function createLifecycle() {
       if (errors.length) throw new AggregateError(errors, "One or more extension cleanups failed");
     }
   };
+}
+
+// src/data/attrs.js
+var NUMERIC_ATTRS_QUERY = String.raw`[:find ?title (count ?b)
+ :where [?b :block/refs ?a] [?a :node/title ?title] [?b :block/string ?s]
+        [(str ?title "::") ?pre] [(clojure.string/starts-with? ?s ?pre)]
+        [(re-pattern "::\\s*-?\\d") ?re] [(re-find ?re ?s)]]`;
+function createAttrIndex({ q, ttlMs = 6e4, now = Date.now }) {
+  let cached = null;
+  let fetchedAt = 0;
+  let inflight = null;
+  return {
+    list() {
+      if (inflight) return inflight;
+      if (cached && now() - fetchedAt < ttlMs) return Promise.resolve(cached);
+      const req = (async () => {
+        const rows = await q(NUMERIC_ATTRS_QUERY) || [];
+        const items = [];
+        for (const row of rows) {
+          if (!Array.isArray(row) || typeof row[0] !== "string") continue;
+          const count = Number(row[1]);
+          if (!Number.isFinite(count)) continue;
+          items.push({ name: row[0], count });
+        }
+        items.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+        if (inflight === req) {
+          cached = items;
+          fetchedAt = now();
+          inflight = null;
+        }
+        return items;
+      })().catch((err) => {
+        if (inflight === req) inflight = null;
+        throw err;
+      });
+      inflight = req;
+      return req;
+    },
+    clear() {
+      cached = null;
+      fetchedAt = 0;
+      inflight = null;
+    }
+  };
+}
+
+// src/data/comments.js
+var COMMENTS_QUERY = `[:find ?tuid ?ruid ?rs ?rt
+ :in $ [?tuid ...]
+ :where [?t :block/uid ?tuid] [?c :block/refs ?t]
+        [?c :block/parents ?rc] [?rc :block/string "[[roam/comments]]"]
+        [?c :block/children ?r] [?r :block/uid ?ruid] [?r :block/string ?rs]
+        [(get-else $ ?r :create/time 0) ?rt]]`;
+var CHUNK_SIZE = 400;
+function createComments({ q, addComment, ttlMs = 6e4, now = Date.now }) {
+  const cache = /* @__PURE__ */ new Map();
+  const uidEpochs = /* @__PURE__ */ new Map();
+  let epoch = 0;
+  function isFresh(uid, nowMs) {
+    const entry = cache.get(uid);
+    return Boolean(entry && nowMs - entry.fetchedAt < ttlMs);
+  }
+  function invalidate(uid) {
+    cache.delete(uid);
+    uidEpochs.set(uid, (uidEpochs.get(uid) ?? 0) + 1);
+  }
+  function clear() {
+    cache.clear();
+    uidEpochs.clear();
+    epoch += 1;
+  }
+  async function load(uids) {
+    const unique = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const uid of uids || []) {
+      if (typeof uid !== "string" || !uid || seen.has(uid)) continue;
+      seen.add(uid);
+      unique.push(uid);
+    }
+    const nowMs = now();
+    const missing = unique.filter((uid) => !isFresh(uid, nowMs));
+    const fetched = /* @__PURE__ */ new Map();
+    for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
+      const chunk = missing.slice(i, i + CHUNK_SIZE);
+      const startEpoch = epoch;
+      const startUidEpochs = new Map(chunk.map((u) => [u, uidEpochs.get(u) ?? 0]));
+      const rows = await q(COMMENTS_QUERY, chunk) || [];
+      const grouped = /* @__PURE__ */ new Map();
+      for (const uid of chunk) grouped.set(uid, []);
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        const [targetUid, replyUid, replyString, createTime] = row;
+        if (typeof targetUid !== "string" || typeof replyUid !== "string") continue;
+        const list = grouped.get(targetUid);
+        if (!list) continue;
+        list.push({
+          uid: replyUid,
+          text: typeof replyString === "string" ? replyString : String(replyString ?? ""),
+          time: typeof createTime === "number" && Number.isFinite(createTime) ? createTime : 0
+        });
+      }
+      const fetchedAt = now();
+      for (const [uid, replies] of grouped) {
+        replies.sort((a, b) => a.time - b.time);
+        if (epoch === startEpoch && (uidEpochs.get(uid) ?? 0) === startUidEpochs.get(uid)) {
+          cache.set(uid, { replies, fetchedAt });
+        }
+        fetched.set(uid, replies);
+      }
+    }
+    const out = /* @__PURE__ */ new Map();
+    for (const uid of unique) {
+      const replies = fetched.has(uid) ? fetched.get(uid) : cache.get(uid)?.replies;
+      if (replies && replies.length > 0) out.set(uid, replies.slice());
+    }
+    return out;
+  }
+  async function add(uid, text) {
+    if (typeof uid !== "string" || !uid) throw new Error("missing block uid");
+    const trimmed = typeof text === "string" ? text.trim() : "";
+    if (!trimmed) throw new Error("comment cannot be empty");
+    const result = await addComment({ "block-uid": uid, "reply-string": trimmed });
+    invalidate(uid);
+    return result;
+  }
+  return { load, add, invalidate, clear };
 }
 
 // src/data/dates.js
@@ -433,29 +559,46 @@ function createLoader({ q, pageTitleToDate, now = () => /* @__PURE__ */ new Date
 }
 
 // src/data/syntax.js
+var MACRO_START_SOURCE = "\\{\\{\\s*(?:\\[\\[plot\\]\\]|plot)\\s*(?::|\\}\\})";
+var RANGE_PRESETS = ["7d", "30d", "90d", "6m", "1y", "all"];
 var KINDS = /* @__PURE__ */ new Set(["spark", "line", "area", "bar", "dots"]);
 var RANGE_UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 };
 var MAX_SERIES = 4;
-function findChartMacro(blockString) {
-  if (typeof blockString !== "string") return null;
-  const startMatch = /\{\{\s*plot\s*:/i.exec(blockString);
-  if (!startMatch) return null;
-  let i = startMatch.index + startMatch[0].length;
-  let bracketDepth = 0;
-  while (i < blockString.length) {
-    if (blockString.startsWith("[[", i)) {
-      bracketDepth += 1;
-      i += 2;
-    } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
-      bracketDepth -= 1;
-      i += 2;
-    } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
-      return blockString.slice(startMatch.index, i + 2);
-    } else {
-      i += 1;
+function findMacros(blockString) {
+  if (typeof blockString !== "string") return [];
+  const re = new RegExp(MACRO_START_SOURCE, "gi");
+  const out = [];
+  let m;
+  while ((m = re.exec(blockString)) !== null) {
+    const start = m.index;
+    const afterStart = start + m[0].length;
+    if (m[0].endsWith("}}")) {
+      out.push({ start, end: afterStart, body: "" });
+      continue;
+    }
+    let i = afterStart;
+    let bracketDepth = 0;
+    let end = -1;
+    while (i < blockString.length) {
+      if (blockString.startsWith("[[", i)) {
+        bracketDepth += 1;
+        i += 2;
+      } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
+        bracketDepth -= 1;
+        i += 2;
+      } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
+        end = i + 2;
+        break;
+      } else {
+        i += 1;
+      }
+    }
+    if (end !== -1) {
+      out.push({ start, end, body: blockString.slice(afterStart, end - 2).trim() });
+      re.lastIndex = end;
     }
   }
-  return null;
+  return out;
 }
 function parseRangeToken(text) {
   if (typeof text !== "string") return null;
@@ -464,6 +607,11 @@ function parseRangeToken(text) {
   const m = /^([1-9]\d*)([dwmy])$/.exec(lower);
   if (!m) return null;
   return { kind: "days", days: Number(m[1]) * RANGE_UNIT_DAYS[m[2]] };
+}
+var PRESET_DAYS = /* @__PURE__ */ new Map();
+for (const token of RANGE_PRESETS) {
+  const parsed = parseRangeToken(token);
+  if (parsed?.kind === "days") PRESET_DAYS.set(parsed.days, token);
 }
 function tokenize(body) {
   const tokens = [];
@@ -537,16 +685,28 @@ function parsePositiveInt(tok) {
   if (!/^[1-9]\d*$/.test(tok.raw)) return null;
   return Number(tok.raw);
 }
+function defaultSpec(defaults, attrs = []) {
+  return {
+    attrs,
+    range: resolveDefaultRange(defaults?.range),
+    kind: resolveDefaultKind(defaults?.kind),
+    num: 1,
+    avg: null,
+    pages: "daily",
+    inPrefix: null,
+    stats: false,
+    scale: null
+  };
+}
 function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }) {
-  const macro = findChartMacro(blockString);
-  if (!macro) {
+  const found = findMacros(blockString)[0];
+  if (!found) {
     return { ok: false, error: "missing {{plot: ...}} macro", raw: String(blockString ?? "") };
   }
-  const raw = macro;
+  const raw = blockString.slice(found.start, found.end);
   const fail = (error) => ({ ok: false, error, raw });
-  const colonIdx = macro.indexOf(":");
-  const body = macro.slice(colonIdx + 1, -2).trim();
-  if (!body) return fail("missing attribute name");
+  const { body } = found;
+  if (!body) return { ok: true, empty: true, spec: defaultSpec(defaults) };
   const lexed = tokenize(body);
   if (lexed.error) return fail(lexed.error);
   const { tokens } = lexed;
@@ -588,17 +748,7 @@ function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }
   }
   if (attrs.length === 0) return fail("missing attribute name");
   if (attrs.length > MAX_SERIES) return fail(`at most ${MAX_SERIES} series allowed`);
-  const spec = {
-    attrs,
-    range: resolveDefaultRange(defaults?.range),
-    kind: resolveDefaultKind(defaults?.kind),
-    num: 1,
-    avg: null,
-    pages: "daily",
-    inPrefix: null,
-    stats: false,
-    scale: null
-  };
+  const spec = defaultSpec(defaults, attrs);
   while (i < tokens.length) {
     const tok = tokens[i];
     if (tok.type !== "word" || tok.hasColon) return fail(`unknown option "${tok.raw}"`);
@@ -674,6 +824,274 @@ function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }
   }
   if (spec.inPrefix !== null) spec.pages = "all";
   return { ok: true, spec };
+}
+function canWriteBare(name) {
+  if (!name || typeof name !== "string") return false;
+  const parsed = parseChartMacro(`{{plot: ${name} 30d spark}}`);
+  if (!parsed.ok || parsed.empty) return false;
+  const s = parsed.spec;
+  return s.attrs.length === 1 && s.attrs[0] === name && s.range.kind === "days" && s.range.days === 30 && s.kind === "spark" && s.num === 1 && s.avg === null && s.pages === "daily" && s.inPrefix === null && s.stats === false && s.scale === null;
+}
+function formatAttr(name) {
+  return canWriteBare(name) ? name : `[[${name}]]`;
+}
+function serializeRange(range) {
+  const r = resolveDefaultRange(range);
+  if (r.kind === "all") return "all";
+  return PRESET_DAYS.get(r.days) ?? `${r.days}d`;
+}
+function serializeSpec(spec) {
+  const parts = [];
+  if (Array.isArray(spec.attrs) && spec.attrs.length > 0) {
+    parts.push(spec.attrs.map(formatAttr).join(", "));
+  }
+  parts.push(serializeRange(spec.range));
+  parts.push(resolveDefaultKind(spec.kind));
+  if (spec.num > 1) parts.push(`num ${spec.num}`);
+  if (spec.avg != null && spec.avg > 0) parts.push(`avg ${spec.avg}`);
+  if (spec.inPrefix) {
+    parts.push(`in [[${spec.inPrefix}]]`);
+  } else if (spec.pages === "all") {
+    parts.push("pages all");
+  }
+  if (spec.stats) parts.push("stats");
+  if (spec.scale === "own" || spec.scale === "shared") parts.push(`scale ${spec.scale}`);
+  return parts.join(" ");
+}
+function replaceMacro(blockString, index, body) {
+  if (typeof blockString !== "string" || !Number.isInteger(index) || index < 0) return null;
+  const target = findMacros(blockString)[index];
+  if (!target) return null;
+  const trimmed = String(body ?? "").trim();
+  const replacement = trimmed ? `{{plot: ${trimmed}}}` : "{{plot}}";
+  return blockString.slice(0, target.start) + replacement + blockString.slice(target.end);
+}
+
+// src/chart/popover.js
+var STOP = ["keydown", "keyup", "keypress", "beforeinput", "input", "paste", "copy", "cut"];
+var MAX_REPLIES = 3;
+var inside = (box, n) => {
+  for (; n; n = n.parentNode) if (n === box) return true;
+  return false;
+};
+function createPopover(root, { onOpen, onComment, onClose } = {}) {
+  const doc = root.ownerDocument || globalThis.document;
+  let el = null;
+  let dateEl = null;
+  let rowsBox = null;
+  let errBox = null;
+  let input = null;
+  let send = null;
+  let view = null;
+  let targetKey = null;
+  let pending = false;
+  let docDown = null;
+  const local = /* @__PURE__ */ new Map();
+  const make = (tag, cls, text) => {
+    const n = doc.createElement(tag);
+    if (cls) n.setAttribute("class", cls);
+    if (text !== void 0) n.textContent = text;
+    return n;
+  };
+  const button = (cls, label, text) => {
+    const b = make("button", cls, text);
+    b.setAttribute("type", "button");
+    b.setAttribute("title", label);
+    b.setAttribute("aria-label", label);
+    return b;
+  };
+  const attrUp = (n, name) => {
+    for (; n && n !== el; n = n.parentNode) {
+      const v = n.getAttribute && n.getAttribute(name);
+      if (v !== null && v !== void 0) return v;
+    }
+    return null;
+  };
+  const target = () => view && view.rows.find((r) => r.key === targetKey) || view && view.rows[0] || null;
+  function repliesFor(row) {
+    const extra = local.get(row.uid);
+    const shown = extra && row.replies.length <= extra.base ? row.replies.concat(extra.items) : row.replies;
+    if (extra && !(row.replies.length <= extra.base)) local.delete(row.uid);
+    return shown;
+  }
+  function renderRows() {
+    while (rowsBox.firstChild) rowsBox.removeChild(rowsBox.firstChild);
+    const multi = view.rows.length > 1 && !!onComment;
+    for (const r of view.rows) {
+      const box = make("div", "rac-pop-item");
+      const row = make("div", `rac-pop-row${multi && r === target() ? " rac-pop-target" : ""}`);
+      row.appendChild(make("span", `rac-swatch rac-sw${r.key}`));
+      const name = make("span", "rac-pop-name", r.name);
+      if (multi) name.setAttribute("data-pop-pick", String(r.key));
+      row.appendChild(name);
+      row.appendChild(make("span", "rac-pop-value", r.value));
+      if (onOpen) {
+        const open = button("rac-pop-open", `Open ${r.name} block`, "Open");
+        open.setAttribute("data-pop-open", r.uid);
+        row.appendChild(open);
+      }
+      box.appendChild(row);
+      const replies = repliesFor(r);
+      if (replies.length) {
+        const list = make("div", "rac-pop-replies");
+        replies.slice(-MAX_REPLIES).forEach((t) => list.appendChild(make("div", "rac-pop-reply", t)));
+        if (replies.length > MAX_REPLIES) list.appendChild(make("div", "rac-pop-more", `+${replies.length - MAX_REPLIES} more`));
+        box.appendChild(list);
+      }
+      rowsBox.appendChild(box);
+    }
+  }
+  function syncComposer() {
+    if (!input) return;
+    const t = target();
+    if (t) input.setAttribute("placeholder", `Comment on ${t.name}…`);
+    input.disabled = pending;
+    send.disabled = pending;
+  }
+  function submit() {
+    const t = target();
+    const text = input.value.trim();
+    if (pending || !t || !text) return;
+    const mine = el;
+    const focused = doc.activeElement === input;
+    pending = true;
+    errBox.textContent = "";
+    errBox.style.display = "none";
+    syncComposer();
+    let p;
+    try {
+      p = Promise.resolve(onComment(t.uid, text));
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    p.then(
+      () => {
+        if (el !== mine) return;
+        pending = false;
+        input.value = "";
+        const extra = local.get(t.uid) || { base: t.replies.length, items: [] };
+        extra.items.push(text);
+        local.set(t.uid, extra);
+        renderRows();
+        syncComposer();
+        if (focused && input.focus) input.focus();
+      },
+      (err) => {
+        if (el !== mine) return;
+        pending = false;
+        errBox.textContent = err && err.message ? err.message : String(err);
+        errBox.style.display = "block";
+        syncComposer();
+        if (focused && input.focus) input.focus();
+      }
+    );
+  }
+  function onClick(ev) {
+    ev.stopPropagation();
+    const act = attrUp(ev.target, "data-pop-act");
+    if (act === "close") return close();
+    if (act === "send") return submit();
+    const uid = attrUp(ev.target, "data-pop-open");
+    if (uid !== null) {
+      if (onOpen) onOpen(uid, { main: !!ev.shiftKey });
+      return;
+    }
+    const key = attrUp(ev.target, "data-pop-pick");
+    if (key !== null) {
+      targetKey = Number(key);
+      renderRows();
+      syncComposer();
+    }
+  }
+  function onKeydown(ev) {
+    ev.stopPropagation();
+    if (ev.key === "Escape") {
+      close();
+    } else if (ev.key === "Enter" && ev.target === input && !ev.isComposing) {
+      if (ev.preventDefault) ev.preventDefault();
+      submit();
+    }
+  }
+  const stop = (ev) => ev.stopPropagation();
+  function onDocDown(ev) {
+    if (!inside(root, ev.target)) close();
+  }
+  function build() {
+    el = make("div", "rac-pop");
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-label", "Point details");
+    const head = make("div", "rac-pop-head");
+    dateEl = make("span", "rac-pop-date");
+    const x = button("rac-pop-close", "Close", "×");
+    x.setAttribute("data-pop-act", "close");
+    head.appendChild(dateEl);
+    head.appendChild(x);
+    rowsBox = make("div", "rac-pop-rows");
+    el.appendChild(head);
+    el.appendChild(rowsBox);
+    errBox = make("div", "rac-pop-error");
+    errBox.setAttribute("role", "alert");
+    errBox.style.display = "none";
+    if (onComment) {
+      const form = make("div", "rac-pop-form");
+      input = make("input", "rac-pop-input");
+      input.setAttribute("type", "text");
+      input.setAttribute("aria-label", "Comment");
+      send = button("rac-pop-send", "Comment", "Comment");
+      send.setAttribute("data-pop-act", "send");
+      form.appendChild(input);
+      form.appendChild(send);
+      el.appendChild(errBox);
+      el.appendChild(form);
+    }
+    STOP.filter((t) => t !== "keydown").forEach((t) => el.addEventListener(t, stop));
+    el.addEventListener("keydown", onKeydown);
+    el.addEventListener("click", onClick);
+    root.appendChild(el);
+    docDown = onDocDown;
+    doc.addEventListener("pointerdown", docDown, true);
+  }
+  function teardown() {
+    if (!el) return false;
+    doc.removeEventListener("pointerdown", docDown, true);
+    STOP.filter((t) => t !== "keydown").forEach((t) => el.removeEventListener(t, stop));
+    el.removeEventListener("keydown", onKeydown);
+    el.removeEventListener("click", onClick);
+    if (el.parentNode) el.parentNode.removeChild(el);
+    el = dateEl = rowsBox = errBox = input = send = view = null;
+    docDown = null;
+    targetKey = null;
+    pending = false;
+    local.clear();
+    return true;
+  }
+  function show(next) {
+    const fresh = !el;
+    if (fresh) build();
+    if (view && view.date !== next.date && !pending) {
+      if (input) input.value = "";
+      errBox.textContent = "";
+      errBox.style.display = "none";
+    }
+    view = next;
+    if (!view.rows.some((r) => r.key === targetKey)) targetKey = view.rows[0].key;
+    dateEl.textContent = view.date;
+    el.style.left = `${Math.round(view.left)}px`;
+    el.style.top = `${Math.round(view.top)}px`;
+    el.style.width = `${Math.round(view.width)}px`;
+    renderRows();
+    syncComposer();
+  }
+  function close() {
+    if (teardown() && onClose) onClose();
+  }
+  return {
+    show,
+    close,
+    destroy: teardown,
+    isOpen: () => !!el,
+    node: () => el
+  };
 }
 
 // src/chart/scale.js
@@ -777,8 +1195,16 @@ var shortDate = (t) => {
   return `${MON[d.getMonth()]} ${d.getDate()}`;
 };
 var longDate = (t) => `${shortDate(t)}, ${new Date(t).getFullYear()}`;
+var NOTE_MAX = 80;
+var STOPPED = ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick"];
+var ICONS = {
+  edit: "M2.5 13.5l.5-3 7-7 2.5 2.5-7 7zM9 5l2.5 2.5",
+  text: "M3 4h10M8 4v9",
+  refresh: "M13 8a5 5 0 11-1.6-3.7M13 2.5V5h-2.5"
+};
+var cut = (t) => t.length > NOTE_MAX ? `${t.slice(0, NOTE_MAX - 1)}…` : t;
 var rangeLabel = (spec) => spec && spec.range && spec.range.kind === "days" ? ` in last ${spec.range.days}d` : "";
-function renderChart(container, model, spec, { theme, onOpen } = {}) {
+function renderChart(container, model, spec, { theme, onOpen, onEdit, onEditText, onRefresh, onComment, comments } = {}) {
   const doc = container.ownerDocument || globalThis.document;
   const root = doc.createElement("div");
   const hidden = /* @__PURE__ */ new Set();
@@ -789,6 +1215,9 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
   let observer = null;
   let loggedError = false;
   let destroyed = false;
+  let notes = comments || /* @__PURE__ */ new Map();
+  let pinned = null;
+  let toolsEl = null;
   const spark = spec.kind === "spark";
   const svgEl = (name, attrs = {}, kids = []) => {
     const n = doc.createElementNS(SVG, name);
@@ -808,9 +1237,46 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
     n.appendChild(t);
     return n;
   };
+  const repliesOf = (uid) => notes && notes.get && notes.get(uid) || [];
   const clear = () => {
-    while (root.firstChild) root.removeChild(root.firstChild);
+    const keep = pop.node();
+    const doomed = [];
+    for (let n = root.firstChild; n; n = n.nextSibling) if (n !== keep) doomed.push(n);
+    doomed.forEach((n) => root.removeChild(n));
+    toolsEl = null;
   };
+  const resetCross = () => {
+    if (geo) geo.cross.setAttribute("visibility", "hidden");
+  };
+  const pop = createPopover(root, {
+    onOpen,
+    onComment,
+    onClose: () => {
+      pinned = null;
+      resetCross();
+    }
+  });
+  function toolButton(act, label, cls) {
+    const b = doc.createElement("button");
+    b.setAttribute("type", "button");
+    b.setAttribute("class", `rac-tool ${cls || ""}`.trim());
+    b.setAttribute("data-rac-act", act);
+    b.setAttribute("title", label);
+    b.setAttribute("aria-label", label);
+    const icon = svgEl("svg", { class: "rac-icon", width: 14, height: 14, viewBox: "0 0 16 16", "aria-hidden": "true" }, [
+      svgEl("path", { d: ICONS[act === "edit" ? "edit" : act === "text" ? "text" : "refresh"], fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round" })
+    ]);
+    b.appendChild(icon);
+    return b;
+  }
+  function tools() {
+    if (spark || toolsEl || !(onEdit || onEditText || onRefresh)) return;
+    toolsEl = htmlEl("rac-tools");
+    if (onEdit) toolsEl.appendChild(toolButton("edit", "Edit chart"));
+    if (onEditText) toolsEl.appendChild(toolButton("text", "Edit text"));
+    if (onRefresh) toolsEl.appendChild(toolButton("refresh", "Refresh"));
+    root.appendChild(toolsEl);
+  }
   function applyTheme() {
     root.setAttribute("class", `rac-root${spark ? " rac-spark" : ""}${theme && theme.dark ? " rac-dark" : ""}`);
     if (theme && root.style && root.style.setProperty) {
@@ -835,6 +1301,7 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
     root.appendChild(n);
   }
   function showError(err) {
+    pop.close();
     clear();
     geo = null;
     const msg = err && err.message ? err.message : String(err);
@@ -846,6 +1313,7 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       }
     }
     textState("plot: error", msg);
+    tools();
   }
   function pathFor(pts, X, Y) {
     return pts.map((p, i) => `${i ? "L" : "M"}${X(p.t).toFixed(1)} ${Y(p.value).toFixed(1)}`).join("");
@@ -931,6 +1399,7 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       const avg = spec.avg ? trailingMean(pts, spec.avg) : [];
       const mute = avg.length ? " rac-muted" : "";
       const kind = spark ? "line" : spec.kind;
+      const barBase = own ? bottom : Y(Math.max(ys[i].lo, 0));
       if (kind === "area") {
         const base = bottom;
         const d = segmentsByGap(pts).map((seg) => `${pathFor(seg, X, Y)}L${X(seg[seg.length - 1].t).toFixed(1)} ${base.toFixed(1)}L${X(seg[0].t).toFixed(1)} ${base.toFixed(1)}Z`).join("");
@@ -942,15 +1411,22 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
           for (const p of pts) marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
         }
       } else if (kind === "bar") {
-        const base = own ? bottom : Y(Math.max(ys[i].lo, 0));
         for (const p of pts) {
           const y = Y(p.value);
-          marks.push(titled(svgEl("rect", { class: `rac-bar ${cls}${mute}`, x: X(p.t) - bw * nBar / 2 + i * bw, y: Math.min(y, base), width: bw, height: Math.max(1, Math.abs(base - y)) }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
+          marks.push(titled(svgEl("rect", { class: `rac-bar ${cls}${mute}`, x: X(p.t) - bw * nBar / 2 + i * bw, y: Math.min(y, barBase), width: bw, height: Math.max(1, Math.abs(barBase - y)) }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
         }
       } else if (kind === "dots") {
         for (const p of pts) marks.push(titled(svgEl("circle", { class: `rac-dot ${cls}${mute}`, cx: X(p.t), cy: Y(p.value), r: 3 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
       }
       if (avg.length) marks.push(svgEl("path", { class: `rac-avg ${cls}`, d: pathSegments(avg, X, Y) }));
+      if (!spark) {
+        for (const p of pts) {
+          if (!repliesOf(p.uid).length) continue;
+          marks.push(
+            kind === "bar" ? svgEl("circle", { class: `rac-note ${cls}`, cx: X(p.t) - bw * nBar / 2 + i * bw + bw / 2, cy: Math.min(Y(p.value), barBase) - 6, r: 3 }) : svgEl("circle", { class: `rac-note ${cls}`, cx: X(p.t), cy: Y(p.value), r: 5 })
+          );
+        }
+      }
       if (spark) {
         for (const p of pts) marks.push(titled(svgEl("circle", { class: "rac-pt", cx: X(p.t), cy: Y(p.value), r: 2.5 }), `${longDate(p.t)} · ${withUnit(p.value, s.unit, pr)}`));
       }
@@ -977,9 +1453,15 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       l.setAttribute("class", "rac-last");
       l.textContent = lastText;
       root.appendChild(l);
+      if (onEdit) root.appendChild(toolButton("edit", "Edit chart", "rac-tool-spark"));
     }
     if (!spark) {
-      const ro = htmlEl("rac-readout", "");
+      const ro = htmlEl("rac-readout");
+      geo.line = htmlEl("rac-readout-line", "");
+      geo.note = htmlEl("rac-readout-note", "");
+      geo.note.style.display = "none";
+      ro.appendChild(geo.line);
+      ro.appendChild(geo.note);
       ro.style.display = "none";
       root.appendChild(ro);
       geo.readout = ro;
@@ -1024,6 +1506,7 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       if (!current) {
         const f = frame(spark ? SPARK_W : Math.max(120, width || container.clientWidth || 320), spark ? SPARK_H : H, "rac-loading");
         root.appendChild(f);
+        pop.close();
         return;
       }
       if (current.error) return showError(current.error);
@@ -1031,7 +1514,11 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       const real = all.filter((s) => !s.missingPage);
       const names = all.map((s) => s.name).join(", ");
       const missing = all.filter((s) => s.missingPage);
-      if (!real.length) return textState(missing.map((s) => `plot: no page [[${s.name}]]`).join(" · ") || `${names} · no values${rangeLabel(spec)}`);
+      if (!real.length) {
+        textState(missing.map((s) => `plot: no page [[${s.name}]]`).join(" · ") || `${names} · no values${rangeLabel(spec)}`);
+        tools();
+        return pop.close();
+      }
       const vis = real.filter((s) => !hidden.has(all.indexOf(s)) && s.points.length);
       const total = real.reduce((n, s) => n + s.points.length, 0);
       if (!total) {
@@ -1048,6 +1535,8 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       }
       missing.forEach((s) => textState(`plot: no page [[${s.name}]]`));
       skippedNote(real);
+      tools();
+      syncPop();
     } catch (err) {
       showError(err);
     }
@@ -1065,38 +1554,85 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
     }
     return best;
   }
-  function moveHover(ev) {
-    if (!geo) return;
-    const t = snap(localX(ev));
-    if (t === null) return;
+  function rowsAt(t) {
     const rows = [];
     geo.vis.forEach((s) => {
       const i = nearestIndex(s.points, t);
       if (i >= 0 && s.points[i].t === t) rows.push({ s, p: s.points[i] });
     });
-    hover = rows;
-    const x = geo.X(t);
+    return rows;
+  }
+  function placeCross(x) {
     geo.cross.setAttribute("x1", String(x));
     geo.cross.setAttribute("x2", String(x));
     geo.cross.setAttribute("visibility", "visible");
-    geo.readout.textContent = [shortDate(t), ...rows.map((r) => `${r.s.name} ${withUnit(r.p.value, r.s.unit, prec(r.s))}`)].join(" · ");
+  }
+  function moveHover(ev) {
+    if (!geo) return;
+    const box = pop.node();
+    for (let n = ev.target; box && n && n !== root; n = n.parentNode) {
+      if (n === box) return leaveHover();
+    }
+    const t = snap(localX(ev));
+    if (t === null) return;
+    const rows = rowsAt(t);
+    hover = rows;
+    const x = geo.X(t);
+    placeCross(x);
+    geo.line.textContent = [shortDate(t), ...rows.map((r) => `${r.s.name} ${withUnit(r.p.value, r.s.unit, prec(r.s))}`)].join(" · ");
+    const newest = rows.flatMap((r) => repliesOf(r.p.uid)).reduce((a, b) => a && (a.time || 0) > (b.time || 0) ? a : b, null);
+    geo.note.textContent = newest ? cut(newest.text) : "";
+    geo.note.style.display = newest ? "block" : "none";
     geo.readout.style.display = "block";
-    geo.readout.style.left = `${Math.max(0, Math.min(x + 8, geo.W - 140))}px`;
+    const reserve = (geo.readout.offsetWidth || 140) + (toolsEl ? 96 : 0);
+    geo.readout.style.left = `${Math.max(0, Math.min(x + 8, geo.W - reserve))}px`;
   }
   function leaveHover() {
     if (!geo) return;
     hover = null;
-    geo.cross.setAttribute("visibility", "hidden");
+    if (pinned === null) resetCross();
+    else placeCross(geo.X(pinned));
     geo.readout.style.display = "none";
   }
-  function within(el, cls) {
+  function syncPop() {
+    if (pinned === null) return;
+    const rows = geo ? rowsAt(pinned) : [];
+    if (!rows.length) return pop.close();
+    const x = geo.X(pinned);
+    placeCross(x);
+    const w = Math.min(260, geo.W - 8);
+    const left = x + 10 + w <= geo.W ? x + 10 : x - 10 - w;
+    pop.show({
+      date: longDate(pinned),
+      left: Math.max(0, Math.min(left, geo.W - w)),
+      top: geo.top,
+      width: w,
+      rows: rows.map((r) => ({
+        key: current.series.indexOf(r.s),
+        name: r.s.name,
+        value: withUnit(r.p.value, r.s.unit, prec(r.s)),
+        uid: r.p.uid,
+        replies: repliesOf(r.p.uid).map((c) => c.text)
+      }))
+    });
+  }
+  function actionOf(el) {
     for (; el && el !== root; el = el.parentNode) {
-      if (el.getAttribute && el.getAttribute("class") && el.getAttribute("class").split(" ").includes(cls)) return true;
+      const v = el.getAttribute && el.getAttribute("data-rac-act");
+      if (v) return v;
     }
-    return false;
+    return null;
   }
   function onClick(ev) {
+    ev.stopPropagation();
     try {
+      const act = actionOf(ev.target);
+      if (act) {
+        const fn = { edit: onEdit, text: onEditText, refresh: onRefresh }[act];
+        if (fn) fn();
+        return;
+      }
+      if (spark) return;
       for (let el = ev.target; el && el !== root; el = el.parentNode) {
         const id = el.getAttribute && el.getAttribute("data-rac-series");
         if (id !== null && id !== void 0 && id !== "") {
@@ -1108,34 +1644,27 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
         }
       }
       if (!geo) return;
-      if (within(ev.target, "rac-readout")) {
-        if (hover && hover.length && onOpen) onOpen(hover[0].p.uid, { main: !!ev.shiftKey });
-        return;
-      }
       const r = geo.svg.getBoundingClientRect();
       const x = ev.clientX - r.left;
       const y = ev.clientY - r.top;
-      if (x < geo.x0 || x > geo.x1 || y < geo.top || y > geo.bottom) return;
+      if (x < geo.x0 || x > geo.x1 || y < geo.top || y > geo.bottom) return pop.close();
       const t = snap(x);
       if (t === null) return;
-      for (const s of geo.vis) {
-        const i = nearestIndex(s.points, t);
-        if (i >= 0 && s.points[i].t === t) {
-          if (onOpen) onOpen(s.points[i].uid, { main: !!ev.shiftKey });
-          return;
-        }
-      }
+      pinned = t;
+      syncPop();
     } catch (err) {
       showError(err);
     }
   }
+  const stop = (ev) => ev.stopPropagation();
   applyTheme();
   container.appendChild(root);
   width = container.clientWidth || 0;
+  STOPPED.forEach((t) => root.addEventListener(t, stop));
+  root.addEventListener("click", onClick);
   if (!spark) {
     root.addEventListener("pointermove", moveHover, { passive: true });
     root.addEventListener("pointerleave", leaveHover, { passive: true });
-    root.addEventListener("click", onClick);
   }
   draw();
   if (typeof ResizeObserver !== "undefined" && !spark) {
@@ -1155,13 +1684,20 @@ function renderChart(container, model, spec, { theme, onOpen } = {}) {
       width = container.clientWidth || width;
       draw();
     },
+    setComments(map) {
+      if (destroyed) return;
+      notes = map || /* @__PURE__ */ new Map();
+      draw();
+    },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       if (observer) observer.disconnect();
+      pop.destroy();
       root.removeEventListener("pointermove", moveHover);
       root.removeEventListener("pointerleave", leaveHover);
       root.removeEventListener("click", onClick);
+      STOPPED.forEach((t) => root.removeEventListener(t, stop));
       if (root.parentNode) root.parentNode.removeChild(root);
       clear();
     }
@@ -1212,15 +1748,414 @@ function resolveTheme(element) {
   return { ...LIGHT, accent: [...LIGHT.accent] };
 }
 
+// src/ui/builder.js
+var MAX_ATTRS = 4;
+var MAX_LIST = 8;
+var DEBOUNCE_MS = 150;
+var STOPPED2 = [
+  "mousedown",
+  "mouseup",
+  "pointerdown",
+  "pointerup",
+  "click",
+  "dblclick",
+  "keydown",
+  "keyup",
+  "keypress",
+  "beforeinput",
+  "input",
+  "paste",
+  "copy",
+  "cut"
+];
+var PRESETS = [["7d", 7], ["30d", 30], ["90d", 90], ["6m", 180], ["1y", 365]];
+var KINDS2 = [["spark", "Spark"], ["line", "Line"], ["area", "Area"], ["bar", "Bar"], ["dots", "Dots"]];
+var PAGES = [["daily", "Daily pages"], ["all", "All pages"]];
+var SCALES = [["", "Auto"], ["shared", "Shared"], ["own", "Own"]];
+var AVGS = [["", "Off"], ["7", "7"], ["14", "14"], ["30", "30"]];
+var ordinal = (n) => ({ 1: "1st", 2: "2nd", 3: "3rd" })[n] || `${n}th`;
+var NUMS = [1, 2, 3].map((n) => [String(n), ordinal(n)]);
+function renderBuilder(container, opts) {
+  const { theme, listAttrs, loadPreview, renderPreview, serialize, onDone, onCancel } = opts;
+  const doc = container.ownerDocument;
+  const bound = [];
+  let spec = { ...opts.spec, attrs: [...opts.spec.attrs] };
+  let destroyed = false;
+  let timer = null;
+  let token = 0;
+  let preview = null;
+  let pending = false;
+  let query = "";
+  let open = false;
+  let highlight = 0;
+  let loadState = "idle";
+  let known = [];
+  const el = (tag, cls, text) => {
+    const n = doc.createElement(tag);
+    if (cls) n.setAttribute("class", cls);
+    if (text !== void 0) n.textContent = text;
+    return n;
+  };
+  const on = (n, type, fn) => {
+    n.addEventListener(type, fn);
+    bound.push([n, type, fn]);
+  };
+  const clear = (n) => {
+    while (n.firstChild) n.removeChild(n.firstChild);
+  };
+  const button = (cls, text, fn) => {
+    const b = el("button", cls, text);
+    b.setAttribute("type", "button");
+    on(b, "click", (e) => {
+      e.stopPropagation();
+      fn(e);
+    });
+    return b;
+  };
+  const row = (labelText, control, forId) => {
+    const r = el("div", "rac-b-row");
+    const l = el("label", "rac-b-label", labelText);
+    if (forId) l.setAttribute("for", forId);
+    r.appendChild(l);
+    const c = el("div", "rac-b-control");
+    c.appendChild(control);
+    r.appendChild(c);
+    return { row: r, label: l };
+  };
+  const set = (patch) => {
+    spec = { ...spec, ...patch };
+    sync();
+    schedulePreview();
+  };
+  const root = el("div", theme && theme.dark ? "rac-builder rac-dark" : "rac-builder");
+  if (theme && root.style && root.style.setProperty) {
+    if (theme.accent) root.style.setProperty("--rac-c1", theme.accent[0]);
+    if (theme.grid) root.style.setProperty("--rac-grid", theme.grid);
+    if (theme.muted) root.style.setProperty("--rac-muted", theme.muted);
+  }
+  for (const type of STOPPED2) on(root, type, (e) => e.stopPropagation());
+  const chips = el("span", "rac-b-chips");
+  const input = el("input", "rac-b-input");
+  input.setAttribute("type", "text");
+  input.setAttribute("id", "rac-b-attr");
+  input.setAttribute("placeholder", "Attribute name");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-expanded", "false");
+  input.value = "";
+  const list = el("div", "rac-b-list");
+  list.setAttribute("role", "listbox");
+  list.hidden = true;
+  const plotBox = el("div", "rac-b-plot");
+  plotBox.appendChild(chips);
+  plotBox.appendChild(input);
+  plotBox.appendChild(list);
+  root.appendChild(row("Plot", plotBox, "rac-b-attr").row);
+  const segment = (label, defs, onPick) => {
+    const g = el("div", "rac-b-seg");
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-label", label);
+    const buttons2 = defs.map(([key, text]) => {
+      const b = button("rac-b-segbtn", text, () => onPick(key));
+      g.appendChild(b);
+      return [key, b];
+    });
+    return { group: g, buttons: buttons2 };
+  };
+  const mark = (b, on_) => {
+    b.setAttribute("aria-pressed", on_ ? "true" : "false");
+    if (on_) b.classList.add("rac-on");
+    else b.classList.remove("rac-on");
+  };
+  const rangeDefs = [...PRESETS.map(([t, d]) => [`d${d}`, t]), ["all", "All"]];
+  const rangeSeg = segment("Range", rangeDefs, (key) => set({ range: key === "all" ? { kind: "all" } : { kind: "days", days: Number(key.slice(1)) } }));
+  const allBtn = rangeSeg.buttons[rangeSeg.buttons.length - 1][1];
+  let extraBtn = null;
+  root.appendChild(row("Range", rangeSeg.group).row);
+  const kindSeg = segment("Type", KINDS2, (kind) => set({ kind }));
+  root.appendChild(row("Type", kindSeg.group).row);
+  const select = (id, defs, onPick) => {
+    const s = el("select", "rac-b-select");
+    s.setAttribute("id", id);
+    on(s, "change", () => onPick(s.value));
+    s._defs = defs;
+    return s;
+  };
+  const fill = (s, value) => {
+    clear(s);
+    const defs = s._defs.some(([v]) => v === value) ? s._defs : [...s._defs, [value, value]];
+    for (const [v, t] of defs) {
+      const o = el("option", "", t);
+      o.setAttribute("value", v);
+      s.appendChild(o);
+    }
+    s.value = value;
+  };
+  const field = (id, text, ctl) => {
+    const w = el("span", "rac-b-opt");
+    const l = el("label", "rac-b-optlabel", text);
+    l.setAttribute("for", id);
+    w.appendChild(l);
+    w.appendChild(ctl);
+    return w;
+  };
+  const avgSel = select("rac-b-avg", AVGS, (v) => set({ avg: v === "" ? null : Number(v) }));
+  const numSel = select("rac-b-num", NUMS, (v) => set({ num: Number(v) }));
+  const pagesSel = select("rac-b-pages", PAGES, (pages) => set({ pages }));
+  const scaleSel = select("rac-b-scale", SCALES, (v) => set({ scale: v === "" ? null : v }));
+  const stats2 = el("input", "rac-b-stats");
+  stats2.setAttribute("type", "checkbox");
+  stats2.setAttribute("id", "rac-b-stats");
+  on(stats2, "change", () => set({ stats: !!stats2.checked }));
+  const scaleWrap = field("rac-b-scale", "Scale", scaleSel);
+  const opts_ = el("div", "rac-b-opts");
+  opts_.appendChild(field("rac-b-avg", "Average", avgSel));
+  opts_.appendChild(field("rac-b-stats", "Stats", stats2));
+  opts_.appendChild(field("rac-b-num", "Number", numSel));
+  opts_.appendChild(field("rac-b-pages", "Pages", pagesSel));
+  opts_.appendChild(scaleWrap);
+  root.appendChild(row("Options", opts_).row);
+  const hint = el("div", "rac-b-hint", "Pick an attribute to plot");
+  const chartHost = el("div", "rac-b-chart");
+  const previewBox = el("div", "rac-b-preview");
+  previewBox.appendChild(hint);
+  previewBox.appendChild(chartHost);
+  root.appendChild(row("Preview", previewBox).row);
+  const macro = el("code", "rac-b-macro");
+  const error = el("div", "rac-b-error");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  const done = button("rac-b-done", "Done", submit);
+  const cancel = button("rac-b-cancel", "Cancel", () => onCancel && onCancel());
+  const buttons = el("span", "rac-b-buttons");
+  buttons.appendChild(done);
+  buttons.appendChild(cancel);
+  const footer = el("div", "rac-b-footer");
+  footer.appendChild(macro);
+  footer.appendChild(buttons);
+  root.appendChild(footer);
+  root.appendChild(error);
+  function matches() {
+    const q = query.trim().toLowerCase();
+    return known.filter((a) => !spec.attrs.includes(a.name) && a.name.toLowerCase().includes(q)).slice(0, MAX_LIST);
+  }
+  function addAttr(name) {
+    const n = String(name).trim();
+    if (!n || spec.attrs.includes(n) || spec.attrs.length >= MAX_ATTRS) return;
+    query = "";
+    input.value = "";
+    highlight = 0;
+    open = false;
+    set({ attrs: [...spec.attrs, n] });
+  }
+  function drawChips() {
+    clear(chips);
+    for (const name of spec.attrs) {
+      const c = el("span", "rac-b-chip");
+      c.appendChild(el("span", "rac-b-chiptext", name));
+      const x = button("rac-b-chipx", "×", () => set({ attrs: spec.attrs.filter((a) => a !== name) }));
+      x.setAttribute("aria-label", `Remove ${name}`);
+      c.appendChild(x);
+      chips.appendChild(c);
+    }
+  }
+  function drawList() {
+    clear(list);
+    let shown = false;
+    if (open && spec.attrs.length < MAX_ATTRS) {
+      if (loadState === "loading") {
+        list.appendChild(el("div", "rac-b-note", "Loading attributes…"));
+        shown = true;
+      } else {
+        if (loadState === "error") {
+          list.appendChild(el("div", "rac-b-note", "Could not list attributes"));
+          shown = true;
+        }
+        const items = loadState === "done" ? matches() : [];
+        if (highlight >= items.length) highlight = Math.max(0, items.length - 1);
+        items.forEach((a, i) => {
+          const o = el("div", i === highlight ? "rac-b-item rac-hl" : "rac-b-item");
+          o.setAttribute("role", "option");
+          o.setAttribute("aria-selected", i === highlight ? "true" : "false");
+          o.appendChild(el("span", "rac-b-itemname", a.name));
+          o.appendChild(el("span", "rac-b-itemcount", String(a.count)));
+          on(o, "click", () => {
+            addAttr(a.name);
+            input.focus && input.focus();
+          });
+          list.appendChild(o);
+          shown = true;
+        });
+      }
+    }
+    list.hidden = !shown;
+    input.setAttribute("aria-expanded", shown ? "true" : "false");
+  }
+  function sync() {
+    drawChips();
+    const full = spec.attrs.length >= MAX_ATTRS;
+    input.hidden = full;
+    const days = spec.range.kind === "days" ? spec.range.days : null;
+    const preset = days !== null && PRESETS.some(([, d]) => d === days);
+    if (extraBtn) {
+      extraBtn.remove();
+      extraBtn = null;
+    }
+    if (days !== null && !preset) {
+      extraBtn = button("rac-b-segbtn", `${days}d`, () => {
+      });
+      rangeSeg.group.insertBefore(extraBtn, allBtn);
+      mark(extraBtn, true);
+    }
+    for (const [key, b] of rangeSeg.buttons) {
+      mark(b, key === "all" ? spec.range.kind === "all" : preset && key === `d${days}`);
+    }
+    for (const [key, b] of kindSeg.buttons) mark(b, key === spec.kind);
+    fill(avgSel, spec.avg === null || spec.avg === void 0 ? "" : String(spec.avg));
+    fill(numSel, String(spec.num));
+    fill(pagesSel, spec.pages);
+    fill(scaleSel, spec.scale || "");
+    stats2.checked = !!spec.stats;
+    pagesSel.disabled = spec.inPrefix !== null && spec.inPrefix !== void 0;
+    scaleWrap.hidden = spec.attrs.length < 2;
+    const has2 = spec.attrs.length > 0;
+    macro.textContent = has2 ? `{{plot: ${serialize(spec)}}}` : "{{plot}}";
+    done.disabled = !has2 || pending;
+    cancel.disabled = pending;
+    hint.hidden = has2;
+    drawList();
+  }
+  function stopPreview() {
+    if (preview && preview.destroy) preview.destroy();
+    preview = null;
+    clear(chartHost);
+  }
+  function schedulePreview() {
+    token += 1;
+    clearTimeout(timer);
+    timer = null;
+    if (spec.attrs.length === 0) {
+      stopPreview();
+      return;
+    }
+    const mine = token;
+    timer = setTimeout(async () => {
+      timer = null;
+      const snap = spec;
+      let model;
+      try {
+        model = await loadPreview(snap);
+      } catch (err) {
+        if (mine !== token || destroyed) return;
+        stopPreview();
+        chartHost.appendChild(el("div", "rac-b-note", "Could not load preview"));
+        return;
+      }
+      if (mine !== token || destroyed) return;
+      stopPreview();
+      preview = renderPreview(chartHost, model, snap) || null;
+    }, DEBOUNCE_MS);
+  }
+  async function submit() {
+    if (pending || spec.attrs.length === 0) return;
+    pending = true;
+    error.hidden = true;
+    sync();
+    try {
+      await onDone(spec);
+    } catch (err) {
+      if (destroyed) return;
+      error.textContent = err && err.message || String(err);
+      error.hidden = false;
+    }
+    if (destroyed) return;
+    pending = false;
+    sync();
+  }
+  function begin() {
+    open = true;
+    if (loadState === "idle") {
+      loadState = "loading";
+      Promise.resolve().then(() => listAttrs()).then((rows) => {
+        known = Array.isArray(rows) ? rows : [];
+        loadState = "done";
+      }).catch(() => {
+        loadState = "error";
+      }).then(() => {
+        if (!destroyed) drawList();
+      });
+    }
+    drawList();
+  }
+  on(input, "focus", begin);
+  on(list, "mousedown", (e) => e.preventDefault());
+  on(input, "blur", () => {
+    open = false;
+    drawList();
+  });
+  on(input, "input", () => {
+    query = input.value;
+    highlight = 0;
+    begin();
+  });
+  on(input, "keydown", (e) => {
+    const items = open && loadState === "done" ? matches() : [];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!open) begin();
+      else if (items.length) {
+        highlight = (highlight + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+        drawList();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (items.length && highlight < items.length) addAttr(items[highlight].name);
+      else addAttr(input.value);
+    } else if (e.key === "Escape") {
+      if (open) {
+        e.preventDefault();
+        open = false;
+        drawList();
+      }
+    } else if (e.key === "Backspace" && input.value === "" && spec.attrs.length) {
+      set({ attrs: spec.attrs.slice(0, -1) });
+    }
+  });
+  container.appendChild(root);
+  sync();
+  schedulePreview();
+  return {
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      clearTimeout(timer);
+      timer = null;
+      stopPreview();
+      for (const [n, type, fn] of bound) n.removeEventListener(type, fn);
+      bound.length = 0;
+      if (root.parentNode) root.parentNode.removeChild(root);
+    }
+  };
+}
+
 // src/mount.js
 var BUTTON_SELECTOR = "button.rm-xparser-default-plot";
 var HIDDEN_CLASS = "rac-hidden-button";
-var MACRO_START = /\{\{\s*plot\s*:/gi;
+var CONTEXT_LABEL = "Attribute Charts: Insert chart";
+var STOPPED3 = ["mousedown", "mouseup", "pointerdown", "pointerup", "click", "dblclick"];
+var BLOCK_ID_PREFIX = "block-input-";
+function blockHolderFor(button) {
+  return button.closest?.("[id^='block-input-']") || button.closest?.(".roam-block[id]");
+}
 function blockUidFor(button) {
-  const holder = button.closest?.("[id^='block-input-']") || button.closest?.(".roam-block[id]");
-  const id = holder?.id;
+  const id = blockHolderFor(button)?.id;
   if (!id || id.length < 9) return null;
   return id.slice(-9);
+}
+function windowIdFor(button, uid) {
+  const id = blockHolderFor(button)?.id || "";
+  if (!id.startsWith(BLOCK_ID_PREFIX) || !id.endsWith(`-${uid}`)) return null;
+  return id.slice(BLOCK_ID_PREFIX.length, id.length - uid.length - 1) || null;
 }
 function buttonIndexInBlock(button) {
   const block = button.closest?.(".roam-block") || button.closest?.("[id^='block-input-']");
@@ -1229,20 +2164,12 @@ function buttonIndexInBlock(button) {
   const i = Array.prototype.indexOf.call(all, button);
   return i < 0 ? 0 : i;
 }
-function nthMacroSlice(blockString, index) {
-  MACRO_START.lastIndex = 0;
-  let m;
-  let n = 0;
-  while ((m = MACRO_START.exec(blockString)) !== null) {
-    if (n === index) return blockString.slice(m.index);
-    n += 1;
-  }
-  return blockString;
-}
 function startMount({
   doc = globalThis.document,
   api = globalThis.roamAlphaAPI,
   loader,
+  attrIndex,
+  comments,
   getDefaults,
   lifecycle,
   MutationObserverCtor = globalThis.MutationObserver,
@@ -1270,18 +2197,70 @@ function startMount({
       console.error("[attr-charts] open failed", error);
     }
   }
+  function setHostClass(entry, building) {
+    const spark = !building && entry.spec?.kind === "spark";
+    entry.host.setAttribute(
+      "class",
+      `rac-host dont-focus-block${spark ? " rac-host-spark" : ""}${building ? " rac-host-building" : ""}`
+    );
+  }
+  function pointUids(model) {
+    const uids = [];
+    for (const s of model?.series || []) for (const p of s.points || []) if (p.uid) uids.push(p.uid);
+    return uids;
+  }
+  function editText(entry) {
+    const windowId = windowIdFor(entry.button, entry.uid);
+    if (!windowId) return;
+    try {
+      const result = api.ui.setBlockFocusAndSelection({ location: { "block-uid": entry.uid, "window-id": windowId } });
+      if (result && typeof result.catch === "function") result.catch((error) => console.error("[attr-charts] edit text failed", error));
+    } catch (error) {
+      console.error("[attr-charts] edit text failed", error);
+    }
+  }
+  function applyComments(entry, map) {
+    if (entry.destroyed || !entry.chart) return;
+    if (!map.size && !entry.comments.size) return;
+    entry.comments = map;
+    entry.chart.setComments(map);
+  }
+  async function loadComments(entry, token) {
+    const uids = pointUids(entry.model);
+    if (!uids.length) return;
+    try {
+      const map = await comments.load(uids);
+      if (token !== entry.token) return;
+      applyComments(entry, map);
+    } catch (error) {
+      console.error("[attr-charts] comments failed", error);
+    }
+  }
+  async function addComment(entry, uid, text) {
+    await comments.add(uid, text);
+    try {
+      applyComments(entry, await comments.load(pointUids(entry.model)));
+    } catch (error) {
+      console.error("[attr-charts] comments failed", error);
+    }
+  }
   function draw(entry, model) {
     entry.chart = renderChart(entry.host, model, entry.spec, {
       theme: resolveTheme(entry.host),
+      comments: entry.comments,
       onOpen,
+      onEdit: () => openBuilder(entry, entry.spec),
+      onEditText: () => editText(entry),
       onRefresh: () => {
         loader.clear();
+        comments.clear();
         void load(entry);
-      }
+      },
+      onComment: (uid, text) => addComment(entry, uid, text)
     });
   }
   async function load(entry) {
-    if (entry.destroyed) return;
+    if (entry.destroyed || entry.builder || !entry.chart) return;
     entry.wanted = true;
     const token = ++entry.token;
     let model;
@@ -1290,20 +2269,98 @@ function startMount({
     } catch (error) {
       model = { series: [], start: null, end: /* @__PURE__ */ new Date(), error: error?.message || String(error) };
     }
-    if (entry.destroyed || token !== entry.token) return;
+    if (entry.destroyed || token !== entry.token || !entry.chart) return;
     entry.model = model;
     entry.chart.update(model);
+    if (entry.spec.kind !== "spark" && !model.error) await loadComments(entry, token);
+  }
+  function clearView(entry) {
+    try {
+      entry.chart?.destroy();
+    } catch (error) {
+      console.error("[attr-charts] destroy failed", error);
+    }
+    entry.chart = null;
+    entry.state?.remove();
+    entry.state = null;
+  }
+  function showState(entry, message, title) {
+    clearView(entry);
+    const state = doc.createElement("div");
+    state.setAttribute("class", "rac-root");
+    for (const type of STOPPED3) state.addEventListener(type, (e) => e.stopPropagation());
+    const text = doc.createElement("div");
+    text.setAttribute("class", "rac-state");
+    text.textContent = message;
+    if (title) text.setAttribute("title", title);
+    state.appendChild(text);
+    const edit = doc.createElement("button");
+    edit.setAttribute("type", "button");
+    edit.setAttribute("class", "rac-state-edit");
+    edit.textContent = "Edit chart";
+    edit.addEventListener("click", () => openBuilder(entry, parseChartMacro("{{plot}}", getDefaults()).spec));
+    state.appendChild(edit);
+    entry.host.appendChild(state);
+    entry.state = state;
+  }
+  function closeBuilder(entry) {
+    if (!entry.builder) return;
+    try {
+      entry.builder.destroy();
+    } catch (error) {
+      console.error("[attr-charts] builder destroy failed", error);
+    }
+    entry.builder = null;
+  }
+  function cancelBuilder(entry) {
+    if (entry.destroyed) return;
+    closeBuilder(entry);
+    setHostClass(entry, false);
+    if (!entry.spec) {
+      showState(entry, "plot: no attribute chosen");
+      return;
+    }
+    draw(entry, entry.model);
+    if (!entry.model) void load(entry);
+  }
+  async function finishBuilder(entry, spec) {
+    const pulled = await api.data.pull("[:block/string]", [":block/uid", entry.uid]);
+    const string = pulled?.[":block/string"];
+    const next = typeof string === "string" ? replaceMacro(string, entry.index, serializeSpec(spec)) : null;
+    if (next === null) throw new Error("the block changed; reopen the builder");
+    if (next === string) {
+      closeBuilder(entry);
+      entry.spec = spec;
+      setHostClass(entry, false);
+      draw(entry, entry.model);
+      if (!entry.model) void load(entry);
+      return;
+    }
+    await api.updateBlock({ block: { uid: entry.uid, string: next } });
+  }
+  function openBuilder(entry, spec) {
+    if (entry.destroyed || entry.builder) return;
+    entry.token += 1;
+    clearView(entry);
+    setHostClass(entry, true);
+    entry.builder = renderBuilder(entry.host, {
+      spec,
+      theme: resolveTheme(entry.host),
+      listAttrs: () => attrIndex.list(),
+      loadPreview: (next) => loader.loadSeries(next),
+      renderPreview: (el, model, next) => renderChart(el, model, next, { theme: resolveTheme(entry.host) }),
+      serialize: serializeSpec,
+      onDone: (next) => finishBuilder(entry, next),
+      onCancel: () => cancelBuilder(entry)
+    });
   }
   function destroy(entry) {
     if (entry.destroyed) return;
     entry.destroyed = true;
     if (io) io.unobserve(entry.host);
     hostEntries.delete(entry.host);
-    try {
-      entry.chart?.destroy();
-    } catch (error) {
-      console.error("[attr-charts] destroy failed", error);
-    }
+    closeBuilder(entry);
+    clearView(entry);
     entry.host.remove();
     entry.button.classList.remove(HIDDEN_CLASS);
     mounts.delete(entry.button);
@@ -1318,29 +2375,42 @@ function startMount({
       const pulled = await api.data.pull("[:block/string]", [":block/uid", uid]);
       if (disposed || !isConnected(button) || mounts.has(button)) return;
       const blockString = pulled?.[":block/string"];
-      const parsed = typeof blockString === "string" ? parseChartMacro(nthMacroSlice(blockString, index), getDefaults()) : { ok: false, error: "block not found", raw: "" };
+      let parsed;
+      if (typeof blockString === "string") {
+        const macro = findMacros(blockString)[index];
+        parsed = parseChartMacro(macro ? blockString.slice(macro.start, macro.end) : blockString, getDefaults());
+      } else {
+        parsed = { ok: false, error: "block not found", raw: "" };
+      }
       const next = button.nextSibling;
       if (next?.classList?.contains("rac-host")) next.remove();
       const host = doc.createElement("div");
-      const isSpark = parsed.ok && parsed.spec.kind === "spark";
-      host.setAttribute("class", `rac-host${isSpark ? " rac-host-spark" : ""}`);
       button.parentNode.insertBefore(host, button.nextSibling);
       button.classList.add(HIDDEN_CLASS);
-      const entry = { button, host, uid, spec: parsed.ok ? parsed.spec : null, chart: null, model: null, token: 0, destroyed: false, wanted: false };
+      const entry = {
+        button,
+        host,
+        uid,
+        index,
+        spec: parsed.ok && !parsed.empty ? parsed.spec : null,
+        chart: null,
+        builder: null,
+        state: null,
+        model: null,
+        comments: /* @__PURE__ */ new Map(),
+        token: 0,
+        destroyed: false,
+        wanted: false
+      };
+      setHostClass(entry, false);
       mounts.set(button, entry);
       hostEntries.set(host, entry);
       if (!parsed.ok) {
-        const state = doc.createElement("div");
-        state.setAttribute("class", "rac-root");
-        const text = doc.createElement("div");
-        text.setAttribute("class", "rac-state");
-        text.textContent = `plot: ${parsed.error}`;
-        text.setAttribute("title", parsed.raw);
-        state.appendChild(text);
-        host.appendChild(state);
-        entry.chart = { update() {
-        }, destroy() {
-        } };
+        showState(entry, `plot: ${parsed.error}`, parsed.raw);
+        return;
+      }
+      if (parsed.empty) {
+        openBuilder(entry, parsed.spec);
         return;
       }
       draw(entry, null);
@@ -1373,6 +2443,13 @@ function startMount({
   lifecycle.observer(domObserver, doc.body, { childList: true, subtree: true });
   const themeObserver = new MutationObserverCtor(() => {
     for (const entry of mounts.values()) {
+      if (entry.builder) {
+        const root = entry.host.querySelectorAll(".rac-builder")[0];
+        if (!root) continue;
+        if (resolveTheme(entry.host).dark) root.classList.add("rac-dark");
+        else root.classList.remove("rac-dark");
+        continue;
+      }
       if (!entry.chart || !entry.spec) continue;
       entry.chart.destroy();
       draw(entry, entry.model);
@@ -1381,8 +2458,29 @@ function startMount({
   lifecycle.observer(themeObserver, doc.documentElement, { attributes: true, attributeFilter: ["class"] });
   themeObserver.observe(doc.body, { attributes: true, attributeFilter: ["class"] });
   doc.querySelectorAll(BUTTON_SELECTOR).forEach((b) => void mountButton(b));
+  async function insertChart(context) {
+    try {
+      const uid = context?.["block-uid"];
+      if (!uid || context["read-only?"]) return;
+      const pulled = await api.data.pull("[:block/string :block/order {:block/_children [:block/uid]}]", [":block/uid", uid]);
+      const string = typeof pulled?.[":block/string"] === "string" ? pulled[":block/string"] : context["block-string"];
+      if (typeof string === "string" && string.trim() === "") {
+        await api.updateBlock({ block: { uid, string: "{{plot}}" } });
+        return;
+      }
+      const parents = pulled?.[":block/_children"];
+      const parentUid = (Array.isArray(parents) ? parents[0] : parents)?.[":block/uid"];
+      const order = pulled?.[":block/order"];
+      if (!parentUid || typeof order !== "number") throw new Error("could not find the parent of the clicked block");
+      await api.createBlock({ location: { "parent-uid": parentUid, order: order + 1 }, block: { string: "{{plot}}" } });
+    } catch (error) {
+      console.error("[attr-charts] insert chart failed", error);
+    }
+  }
+  const ready = api?.ui?.blockContextMenu ? lifecycle.command(api.ui.blockContextMenu, { label: CONTEXT_LABEL, callback: insertChart }).catch((error) => console.error("[attr-charts] context menu failed", error)) : Promise.resolve();
   function refreshAll() {
     loader.clear();
+    comments.clear();
     for (const entry of mounts.values()) if (entry.wanted && entry.spec) void load(entry);
   }
   function unmountAll() {
@@ -1391,7 +2489,7 @@ function startMount({
     for (const entry of [...mounts.values()]) destroy(entry);
     hostEntries.clear();
   }
-  return { refreshAll, unmountAll };
+  return { refreshAll, unmountAll, ready };
 }
 
 // src/settings.js
@@ -1440,7 +2538,7 @@ function createSettingsPanel() {
 // src/extension.js
 var COMMAND_LABEL = "Attribute Charts: Refresh all charts";
 var VERSION_FLAG = "__ROAM_ATTR_CHARTS_VERSION";
-var VERSION = true ? "0.1.0" : "development";
+var VERSION = true ? "0.2.0" : "development";
 var activeLifecycle = null;
 async function onload({ extensionAPI }) {
   if (!extensionAPI) throw new TypeError("Roam did not provide extensionAPI");
@@ -1454,13 +2552,18 @@ async function onload({ extensionAPI }) {
     const asyncQ = roam.data.async?.q;
     const q = asyncQ ? (query, ...inputs) => roam.data.async.q(query, ...inputs) : (query, ...inputs) => roam.data.q(query, ...inputs);
     const loader = createLoader({ q, pageTitleToDate: roam.util.pageTitleToDate });
+    const attrIndex = createAttrIndex({ q });
+    const comments = createComments({ q, addComment: (args) => roam.data.block.addComment(args) });
     const mount = startMount({
       api: roam,
       loader,
+      attrIndex,
+      comments,
       getDefaults: () => getChartDefaults(extensionAPI),
       lifecycle
     });
     lifecycle.add(mount.unmountAll);
+    await mount.ready;
     await lifecycle.command(extensionAPI.ui.commandPalette, {
       label: COMMAND_LABEL,
       callback: () => mount.refreshAll()

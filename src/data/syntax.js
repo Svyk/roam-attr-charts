@@ -1,27 +1,50 @@
+export const MACRO_START_SOURCE = "\\{\\{\\s*(?:\\[\\[plot\\]\\]|plot)\\s*(?::|\\}\\})";
+export const RANGE_PRESETS = ["7d", "30d", "90d", "6m", "1y", "all"];
+
 const KINDS = new Set(["spark", "line", "area", "bar", "dots"]);
 const RANGE_UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 };
 const MAX_SERIES = 4;
 
-export function findChartMacro(blockString) {
-  if (typeof blockString !== "string") return null;
-  const startMatch = /\{\{\s*plot\s*:/i.exec(blockString);
-  if (!startMatch) return null;
-  let i = startMatch.index + startMatch[0].length;
-  let bracketDepth = 0;
-  while (i < blockString.length) {
-    if (blockString.startsWith("[[", i)) {
-      bracketDepth += 1;
-      i += 2;
-    } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
-      bracketDepth -= 1;
-      i += 2;
-    } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
-      return blockString.slice(startMatch.index, i + 2);
-    } else {
-      i += 1;
+export function findMacros(blockString) {
+  if (typeof blockString !== "string") return [];
+  const re = new RegExp(MACRO_START_SOURCE, "gi");
+  const out = [];
+  let m;
+  while ((m = re.exec(blockString)) !== null) {
+    const start = m.index;
+    const afterStart = start + m[0].length;
+    if (m[0].endsWith("}}")) {
+      out.push({ start, end: afterStart, body: "" });
+      continue;
+    }
+    let i = afterStart;
+    let bracketDepth = 0;
+    let end = -1;
+    while (i < blockString.length) {
+      if (blockString.startsWith("[[", i)) {
+        bracketDepth += 1;
+        i += 2;
+      } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
+        bracketDepth -= 1;
+        i += 2;
+      } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
+        end = i + 2;
+        break;
+      } else {
+        i += 1;
+      }
+    }
+    if (end !== -1) {
+      out.push({ start, end, body: blockString.slice(afterStart, end - 2).trim() });
+      re.lastIndex = end;
     }
   }
-  return null;
+  return out;
+}
+
+export function findChartMacro(blockString) {
+  const first = findMacros(blockString)[0];
+  return first ? blockString.slice(first.start, first.end) : null;
 }
 
 function parseRangeToken(text) {
@@ -31,6 +54,12 @@ function parseRangeToken(text) {
   const m = /^([1-9]\d*)([dwmy])$/.exec(lower);
   if (!m) return null;
   return { kind: "days", days: Number(m[1]) * RANGE_UNIT_DAYS[m[2]] };
+}
+
+const PRESET_DAYS = new Map();
+for (const token of RANGE_PRESETS) {
+  const parsed = parseRangeToken(token);
+  if (parsed?.kind === "days") PRESET_DAYS.set(parsed.days, token);
 }
 
 function tokenize(body) {
@@ -110,17 +139,30 @@ function parsePositiveInt(tok) {
   return Number(tok.raw);
 }
 
+function defaultSpec(defaults, attrs = []) {
+  return {
+    attrs,
+    range: resolveDefaultRange(defaults?.range),
+    kind: resolveDefaultKind(defaults?.kind),
+    num: 1,
+    avg: null,
+    pages: "daily",
+    inPrefix: null,
+    stats: false,
+    scale: null,
+  };
+}
+
 export function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }) {
-  const macro = findChartMacro(blockString);
-  if (!macro) {
+  const found = findMacros(blockString)[0];
+  if (!found) {
     return { ok: false, error: "missing {{plot: ...}} macro", raw: String(blockString ?? "") };
   }
-  const raw = macro;
+  const raw = blockString.slice(found.start, found.end);
   const fail = (error) => ({ ok: false, error, raw });
 
-  const colonIdx = macro.indexOf(":");
-  const body = macro.slice(colonIdx + 1, -2).trim();
-  if (!body) return fail("missing attribute name");
+  const { body } = found;
+  if (!body) return { ok: true, empty: true, spec: defaultSpec(defaults) };
 
   const lexed = tokenize(body);
   if (lexed.error) return fail(lexed.error);
@@ -167,17 +209,7 @@ export function parseChartMacro(blockString, defaults = { range: "30d", kind: "s
   if (attrs.length === 0) return fail("missing attribute name");
   if (attrs.length > MAX_SERIES) return fail(`at most ${MAX_SERIES} series allowed`);
 
-  const spec = {
-    attrs,
-    range: resolveDefaultRange(defaults?.range),
-    kind: resolveDefaultKind(defaults?.kind),
-    num: 1,
-    avg: null,
-    pages: "daily",
-    inPrefix: null,
-    stats: false,
-    scale: null,
-  };
+  const spec = defaultSpec(defaults, attrs);
 
   while (i < tokens.length) {
     const tok = tokens[i];
@@ -265,4 +297,62 @@ export function parseChartMacro(blockString, defaults = { range: "30d", kind: "s
 
   if (spec.inPrefix !== null) spec.pages = "all";
   return { ok: true, spec };
+}
+
+function canWriteBare(name) {
+  if (!name || typeof name !== "string") return false;
+  const parsed = parseChartMacro(`{{plot: ${name} 30d spark}}`);
+  if (!parsed.ok || parsed.empty) return false;
+  const s = parsed.spec;
+  return (
+    s.attrs.length === 1 &&
+    s.attrs[0] === name &&
+    s.range.kind === "days" &&
+    s.range.days === 30 &&
+    s.kind === "spark" &&
+    s.num === 1 &&
+    s.avg === null &&
+    s.pages === "daily" &&
+    s.inPrefix === null &&
+    s.stats === false &&
+    s.scale === null
+  );
+}
+
+function formatAttr(name) {
+  return canWriteBare(name) ? name : `[[${name}]]`;
+}
+
+function serializeRange(range) {
+  const r = resolveDefaultRange(range);
+  if (r.kind === "all") return "all";
+  return PRESET_DAYS.get(r.days) ?? `${r.days}d`;
+}
+
+export function serializeSpec(spec) {
+  const parts = [];
+  if (Array.isArray(spec.attrs) && spec.attrs.length > 0) {
+    parts.push(spec.attrs.map(formatAttr).join(", "));
+  }
+  parts.push(serializeRange(spec.range));
+  parts.push(resolveDefaultKind(spec.kind));
+  if (spec.num > 1) parts.push(`num ${spec.num}`);
+  if (spec.avg != null && spec.avg > 0) parts.push(`avg ${spec.avg}`);
+  if (spec.inPrefix) {
+    parts.push(`in [[${spec.inPrefix}]]`);
+  } else if (spec.pages === "all") {
+    parts.push("pages all");
+  }
+  if (spec.stats) parts.push("stats");
+  if (spec.scale === "own" || spec.scale === "shared") parts.push(`scale ${spec.scale}`);
+  return parts.join(" ");
+}
+
+export function replaceMacro(blockString, index, body) {
+  if (typeof blockString !== "string" || !Number.isInteger(index) || index < 0) return null;
+  const target = findMacros(blockString)[index];
+  if (!target) return null;
+  const trimmed = String(body ?? "").trim();
+  const replacement = trimmed ? `{{plot: ${trimmed}}}` : "{{plot}}";
+  return blockString.slice(0, target.start) + replacement + blockString.slice(target.end);
 }
