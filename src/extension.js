@@ -1,3 +1,4 @@
+import { createAttrChartsExtensionTools, installAttrChartsExtensionTools } from "./extension-tools.js";
 import { createLifecycle } from "./lifecycle.js";
 import { createAttrIndex } from "./data/attrs.js";
 import { createComments } from "./data/comments.js";
@@ -46,6 +47,17 @@ export async function onload({ extensionAPI }) {
       label: COMMAND_LABEL,
       callback: () => mount.refreshAll(),
     });
+
+    if (typeof globalThis.window !== "undefined") {
+      const reg = createAttrChartsExtensionTools({
+        roam,
+        q,
+        loader,
+        getDefaults: () => getChartDefaults(extensionAPI),
+        version: VERSION,
+      });
+      lifecycle.add(installAttrChartsExtensionTools(globalThis.window, reg));
+    }
 
     globalThis[VERSION_FLAG] = VERSION;
     lifecycle.add(() => { delete globalThis[VERSION_FLAG]; });

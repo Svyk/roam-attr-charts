@@ -1,5 +1,580 @@
 /* Attribute Charts v0.2.1 | MIT | generated; edit src/ */
 
+// src/data/dates.js
+function localMidnight(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+function dailyUidToDate(uid) {
+  if (typeof uid !== "string") return null;
+  const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(uid);
+  if (!m) return null;
+  const month = Number(m[1]);
+  const day = Number(m[2]);
+  const year = Number(m[3]);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
+    return null;
+  }
+  return date;
+}
+function dateKey(date) {
+  const y = String(date.getFullYear()).padStart(4, "0");
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function rangeStart(range, now = /* @__PURE__ */ new Date()) {
+  if (!range || range.kind === "all") return null;
+  const days = Math.max(1, Math.trunc(range.days));
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+}
+
+// src/data/syntax.js
+var MACRO_START_SOURCE = "\\{\\{\\s*(?:\\[\\[plot\\]\\]|plot)\\s*(?::|\\}\\})";
+var RANGE_PRESETS = ["7d", "30d", "90d", "6m", "1y", "all"];
+var KINDS = /* @__PURE__ */ new Set(["spark", "line", "area", "bar", "dots"]);
+var RANGE_UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 };
+var MAX_SERIES = 4;
+function findMacros(blockString) {
+  if (typeof blockString !== "string") return [];
+  const re = new RegExp(MACRO_START_SOURCE, "gi");
+  const out = [];
+  let m;
+  while ((m = re.exec(blockString)) !== null) {
+    const start = m.index;
+    const afterStart = start + m[0].length;
+    if (m[0].endsWith("}}")) {
+      out.push({ start, end: afterStart, body: "" });
+      continue;
+    }
+    let i = afterStart;
+    let bracketDepth = 0;
+    let end = -1;
+    while (i < blockString.length) {
+      if (blockString.startsWith("[[", i)) {
+        bracketDepth += 1;
+        i += 2;
+      } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
+        bracketDepth -= 1;
+        i += 2;
+      } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
+        end = i + 2;
+        break;
+      } else {
+        i += 1;
+      }
+    }
+    if (end !== -1) {
+      out.push({ start, end, body: blockString.slice(afterStart, end - 2).trim() });
+      re.lastIndex = end;
+    }
+  }
+  return out;
+}
+function parseRangeToken(text) {
+  if (typeof text !== "string") return null;
+  const lower = text.toLowerCase();
+  if (lower === "all") return { kind: "all" };
+  const m = /^([1-9]\d*)([dwmy])$/.exec(lower);
+  if (!m) return null;
+  return { kind: "days", days: Number(m[1]) * RANGE_UNIT_DAYS[m[2]] };
+}
+var PRESET_DAYS = /* @__PURE__ */ new Map();
+for (const token of RANGE_PRESETS) {
+  const parsed = parseRangeToken(token);
+  if (parsed?.kind === "days") PRESET_DAYS.set(parsed.days, token);
+}
+function tokenize(body) {
+  const tokens = [];
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i])) i += 1;
+    if (i >= body.length) break;
+    if (body[i] === ",") {
+      tokens.push({ type: "comma", raw: "," });
+      i += 1;
+      continue;
+    }
+    if (body.startsWith("[[", i)) {
+      const start2 = i;
+      i += 2;
+      let depth = 1;
+      while (i < body.length && depth > 0) {
+        if (body.startsWith("[[", i)) {
+          depth += 1;
+          i += 2;
+        } else if (body.startsWith("]]", i)) {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (depth !== 0) return { error: 'unclosed "[["' };
+      const value2 = body.slice(start2 + 2, i - 2);
+      const hasColon2 = body.startsWith("::", i);
+      if (hasColon2) i += 2;
+      tokens.push({ type: "ref", value: value2, hasColon: hasColon2, raw: body.slice(start2, i) });
+      continue;
+    }
+    const start = i;
+    while (i < body.length && !/\s/.test(body[i]) && body[i] !== "," && !body.startsWith("[[", i)) {
+      i += 1;
+    }
+    const raw = body.slice(start, i);
+    const hasColon = raw.endsWith("::");
+    const value = hasColon ? raw.slice(0, -2) : raw;
+    tokens.push({ type: "word", value, hasColon, raw });
+  }
+  return { tokens };
+}
+function isOptionStart(tokens, idx) {
+  const tok = tokens[idx];
+  if (!tok || tok.type !== "word" || tok.hasColon) return false;
+  const lower = tok.raw.toLowerCase();
+  if (parseRangeToken(lower) || KINDS.has(lower)) return true;
+  if (lower === "stats" || lower === "num" || lower === "avg" || lower === "pages" || lower === "scale") {
+    return true;
+  }
+  const next = tokens[idx + 1];
+  if (lower === "last" && next?.type === "word" && !next.hasColon && parseRangeToken(next.raw)) {
+    return true;
+  }
+  if (lower === "in" && next?.type === "ref") return true;
+  return false;
+}
+function resolveDefaultRange(rangeDefault) {
+  if (rangeDefault && typeof rangeDefault === "object") return rangeDefault;
+  return parseRangeToken(rangeDefault ?? "30d") ?? { kind: "days", days: 30 };
+}
+function resolveDefaultKind(kindDefault) {
+  const lower = typeof kindDefault === "string" ? kindDefault.toLowerCase() : "spark";
+  return KINDS.has(lower) ? lower : "spark";
+}
+function parsePositiveInt(tok) {
+  if (!tok || tok.type !== "word" || tok.hasColon) return null;
+  if (!/^[1-9]\d*$/.test(tok.raw)) return null;
+  return Number(tok.raw);
+}
+function defaultSpec(defaults, attrs = []) {
+  return {
+    attrs,
+    range: resolveDefaultRange(defaults?.range),
+    kind: resolveDefaultKind(defaults?.kind),
+    num: 1,
+    avg: null,
+    pages: "daily",
+    inPrefix: null,
+    stats: false,
+    scale: null
+  };
+}
+function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }) {
+  const found = findMacros(blockString)[0];
+  if (!found) {
+    return { ok: false, error: "missing {{plot: ...}} macro", raw: String(blockString ?? "") };
+  }
+  const raw = blockString.slice(found.start, found.end);
+  const fail = (error) => ({ ok: false, error, raw });
+  const { body } = found;
+  if (!body) return { ok: true, empty: true, spec: defaultSpec(defaults) };
+  const lexed = tokenize(body);
+  if (lexed.error) return fail(lexed.error);
+  const { tokens } = lexed;
+  const attrs = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type === "comma") return fail("empty attribute name");
+    if (tok.type === "ref") {
+      const name = tok.value.trim();
+      if (!name) return fail("empty attribute name");
+      attrs.push(name);
+      i += 1;
+    } else {
+      if (isOptionStart(tokens, i) || /\d/.test(tok.raw)) {
+        if (attrs.length === 0) {
+          return fail(isOptionStart(tokens, i) ? "missing attribute name" : `unknown option "${tok.raw}"`);
+        }
+        return fail("empty attribute name");
+      }
+      const words = [];
+      while (i < tokens.length && tokens[i].type === "word") {
+        if (words.length > 0 && (isOptionStart(tokens, i) || /\d/.test(tokens[i].raw))) break;
+        const w = tokens[i];
+        words.push(w.value);
+        i += 1;
+        if (w.hasColon) break;
+      }
+      const name = words.join(" ").trim();
+      if (!name) return fail("empty attribute name");
+      attrs.push(name);
+    }
+    if (i < tokens.length && tokens[i].type === "comma") {
+      i += 1;
+      if (i >= tokens.length) return fail("empty attribute name");
+      continue;
+    }
+    break;
+  }
+  if (attrs.length === 0) return fail("missing attribute name");
+  if (attrs.length > MAX_SERIES) return fail(`at most ${MAX_SERIES} series allowed`);
+  const spec = defaultSpec(defaults, attrs);
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok.type !== "word" || tok.hasColon) return fail(`unknown option "${tok.raw}"`);
+    const lower = tok.raw.toLowerCase();
+    if (lower === "last") {
+      const next = tokens[i + 1];
+      const range2 = next?.type === "word" && !next.hasColon ? parseRangeToken(next.raw) : null;
+      if (!range2) return fail('expected range after "last"');
+      spec.range = range2;
+      i += 2;
+      continue;
+    }
+    const range = parseRangeToken(lower);
+    if (range) {
+      spec.range = range;
+      i += 1;
+      continue;
+    }
+    if (KINDS.has(lower)) {
+      spec.kind = lower;
+      i += 1;
+      continue;
+    }
+    if (lower === "stats") {
+      spec.stats = true;
+      i += 1;
+      continue;
+    }
+    if (lower === "num") {
+      const n = parsePositiveInt(tokens[i + 1]);
+      if (n === null) return fail(`invalid num value "${tokens[i + 1]?.raw ?? ""}"`);
+      spec.num = n;
+      i += 2;
+      continue;
+    }
+    if (lower === "avg") {
+      const n = parsePositiveInt(tokens[i + 1]);
+      if (n === null) return fail(`invalid avg value "${tokens[i + 1]?.raw ?? ""}"`);
+      spec.avg = n;
+      i += 2;
+      continue;
+    }
+    if (lower === "pages") {
+      const next = tokens[i + 1];
+      const val = next?.type === "word" && !next.hasColon ? next.raw.toLowerCase() : null;
+      if (val !== "daily" && val !== "all") {
+        return fail(`invalid pages option "${next?.raw ?? ""}"`);
+      }
+      spec.pages = val;
+      i += 2;
+      continue;
+    }
+    if (lower === "in") {
+      const next = tokens[i + 1];
+      if (!next || next.type !== "ref" || next.hasColon || !next.value) {
+        return fail('expected [[Prefix]] after "in"');
+      }
+      spec.inPrefix = next.value;
+      i += 2;
+      continue;
+    }
+    if (lower === "scale") {
+      const next = tokens[i + 1];
+      const val = next?.type === "word" && !next.hasColon ? next.raw.toLowerCase() : null;
+      if (val !== "own" && val !== "shared") {
+        return fail(`invalid scale option "${next?.raw ?? ""}"`);
+      }
+      spec.scale = val;
+      i += 2;
+      continue;
+    }
+    return fail(`unknown option "${tok.raw}"`);
+  }
+  if (spec.inPrefix !== null) spec.pages = "all";
+  return { ok: true, spec };
+}
+function canWriteBare(name) {
+  if (!name || typeof name !== "string") return false;
+  const parsed = parseChartMacro(`{{plot: ${name} 30d spark}}`);
+  if (!parsed.ok || parsed.empty) return false;
+  const s = parsed.spec;
+  return s.attrs.length === 1 && s.attrs[0] === name && s.range.kind === "days" && s.range.days === 30 && s.kind === "spark" && s.num === 1 && s.avg === null && s.pages === "daily" && s.inPrefix === null && s.stats === false && s.scale === null;
+}
+function formatAttr(name) {
+  return canWriteBare(name) ? name : `[[${name}]]`;
+}
+function serializeRange(range) {
+  const r = resolveDefaultRange(range);
+  if (r.kind === "all") return "all";
+  return PRESET_DAYS.get(r.days) ?? `${r.days}d`;
+}
+function serializeSpec(spec) {
+  const parts = [];
+  if (Array.isArray(spec.attrs) && spec.attrs.length > 0) {
+    parts.push(spec.attrs.map(formatAttr).join(", "));
+  }
+  parts.push(serializeRange(spec.range));
+  parts.push(resolveDefaultKind(spec.kind));
+  if (spec.num > 1) parts.push(`num ${spec.num}`);
+  if (spec.avg != null && spec.avg > 0) parts.push(`avg ${spec.avg}`);
+  if (spec.inPrefix) {
+    parts.push(`in [[${spec.inPrefix}]]`);
+  } else if (spec.pages === "all") {
+    parts.push("pages all");
+  }
+  if (spec.stats) parts.push("stats");
+  if (spec.scale === "own" || spec.scale === "shared") parts.push(`scale ${spec.scale}`);
+  return parts.join(" ");
+}
+function replaceMacro(blockString, index, body) {
+  if (typeof blockString !== "string" || !Number.isInteger(index) || index < 0) return null;
+  const target = findMacros(blockString)[index];
+  if (!target) return null;
+  const trimmed = String(body ?? "").trim();
+  const replacement = trimmed ? `{{plot: ${trimmed}}}` : "{{plot}}";
+  return blockString.slice(0, target.start) + replacement + blockString.slice(target.end);
+}
+
+// src/extension-tools.js
+var EXTENSION_TOOLS_KEY = "roam-attr-charts";
+var PLOT_MACRO_DATALOG_RE = "(?i)\\{\\{\\s*(?:\\[\\[plot\\]\\]|plot)\\s*(?::|\\}\\})";
+var PLOT_BLOCKS_QUERY = `[:find ?uid ?s ?page-uid ?page-title
+ :where
+ [(re-pattern "${PLOT_MACRO_DATALOG_RE}") ?re]
+ [?b :block/string ?s]
+ [(re-find ?re ?s)]
+ [?b :block/uid ?uid]
+ [?b :block/page ?p]
+ [?p :block/uid ?page-uid]
+ [?p :node/title ?page-title]]`;
+var PLOT_BLOCKS_ON_PAGE_QUERY = `[:find ?uid ?s ?page-uid ?page-title
+ :in $ ?page-uid
+ :where
+ [(re-pattern "${PLOT_MACRO_DATALOG_RE}") ?re]
+ [?p :block/uid ?page-uid]
+ [?p :node/title ?page-title]
+ [?b :block/page ?p]
+ [?b :block/string ?s]
+ [(re-find ?re ?s)]
+ [?b :block/uid ?uid]]`;
+function computeSeriesStats(points) {
+  if (!Array.isArray(points) || points.length === 0) {
+    return { count: 0, min: null, max: null, mean: null, earliest: null, latest: null, delta: null };
+  }
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  for (const p of points) {
+    if (p.value < min) min = p.value;
+    if (p.value > max) max = p.value;
+    sum += p.value;
+  }
+  const first = points[0];
+  const last = points[points.length - 1];
+  return {
+    count: points.length,
+    min,
+    max,
+    mean: Math.round(sum / points.length * 1e3) / 1e3,
+    earliest: { date: first.date, value: first.value },
+    latest: { date: last.date, value: last.value },
+    delta: points.length >= 2 ? Math.round((last.value - first.value) * 1e3) / 1e3 : 0
+  };
+}
+function normalizeSpecInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  if (/^\{\{/.test(trimmed)) return trimmed;
+  return `{{plot: ${trimmed}}}`;
+}
+function clampLimit(raw, fallback = 50, max = 200) {
+  if (!Number.isInteger(raw)) return fallback;
+  return Math.max(1, Math.min(max, raw));
+}
+function isValidOrder(order) {
+  return order === "first" || order === "last" || Number.isInteger(order) && order >= 0;
+}
+function pullEntity(roam, pattern, entity) {
+  const pull = roam?.data?.pull || roam?.pull;
+  if (typeof pull !== "function") return null;
+  return pull.call(roam.data || roam, pattern, entity);
+}
+function createAttrChartsExtensionTools({ roam, q, loader, getDefaults, version = "0.2.1" } = {}) {
+  const runQ = q || ((query, ...inputs) => roam?.data?.q?.(query, ...inputs));
+  const tools = [
+    {
+      name: "ac_list_charts",
+      readOnly: true,
+      description: "List attribute chart macro blocks across the graph or on one page, with parsed specs.",
+      parameters: {
+        type: "object",
+        properties: {
+          page_uid: { type: "string", description: "Optional page uid to restrict the search." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max charts to return (default 50)." }
+        },
+        additionalProperties: false
+      },
+      async execute({ page_uid, limit } = {}) {
+        const cap = clampLimit(limit, 50, 200);
+        const rawRows = page_uid ? await runQ(PLOT_BLOCKS_ON_PAGE_QUERY, String(page_uid).trim()) || [] : await runQ(PLOT_BLOCKS_QUERY) || [];
+        const matchedRows = rawRows.filter((row) => Array.isArray(row) && findMacros(row[1]).length > 0);
+        const defaults = getDefaults?.() || { range: "30d", kind: "spark" };
+        const charts = matchedRows.slice(0, cap).map(([uid, str, pageUid, pageTitle]) => {
+          const parsed = parseChartMacro(str, defaults);
+          return {
+            uid,
+            pageUid,
+            pageTitle,
+            raw: str,
+            parsedOk: parsed.ok,
+            ...parsed.ok ? { empty: Boolean(parsed.empty), spec: parsed.spec } : { error: parsed.error }
+          };
+        });
+        return { charts, count: charts.length, total: matchedRows.length, truncated: matchedRows.length > charts.length };
+      }
+    },
+    {
+      name: "ac_query_series",
+      readOnly: true,
+      description: "Evaluate a plot spec (e.g. 'HRV 90d line') and return numeric series and summary stats.",
+      parameters: {
+        type: "object",
+        required: ["spec"],
+        properties: {
+          spec: { type: "string", minLength: 1, description: "Plot spec body or full plot macro." },
+          include_points: { type: "boolean", description: "Include individual data points (default true, capped by max_points)." },
+          max_points: { type: "integer", minimum: 1, maximum: 500, description: "Max recent points per series when include_points is true (default 120)." }
+        },
+        additionalProperties: false
+      },
+      async execute({ spec, include_points = true, max_points } = {}) {
+        const defaults = getDefaults?.() || { range: "30d", kind: "spark" };
+        const parsed = parseChartMacro(normalizeSpecInput(spec), defaults);
+        if (!parsed.ok) return { ok: false, error: parsed.error };
+        if (parsed.empty) return { ok: false, error: "Chart spec has no attribute name." };
+        const loaded = await loader.loadSeries(parsed.spec);
+        if (loaded.error) return { ok: false, error: loaded.error };
+        const pointCap = clampLimit(max_points, 120, 500);
+        return {
+          ok: true,
+          normalizedMacro: `{{plot: ${serializeSpec(parsed.spec)}}}`,
+          start: loaded.start ? dateKey(loaded.start) : null,
+          end: loaded.end ? dateKey(loaded.end) : null,
+          series: loaded.series.map((s) => {
+            const totalPoints = s.points.length;
+            const points = totalPoints > pointCap ? s.points.slice(totalPoints - pointCap) : s.points;
+            return {
+              name: s.name,
+              unit: s.unit,
+              missingPage: s.missingPage,
+              stats: computeSeriesStats(s.points),
+              skippedCount: s.skipped.length,
+              totalPoints,
+              ...include_points !== false ? { points, pointsTruncated: totalPoints > points.length } : {}
+            };
+          })
+        };
+      }
+    },
+    {
+      name: "ac_insert_chart",
+      description: "Validate a plot spec and create a new chart block under parent_uid, or splice an existing chart block via block_uid.",
+      parameters: {
+        type: "object",
+        required: ["spec"],
+        properties: {
+          spec: { type: "string", minLength: 1, description: "Plot spec body or full plot macro." },
+          parent_uid: { type: "string", description: "Parent block/page uid for creating a new chart block." },
+          block_uid: { type: "string", description: "Existing chart (or empty) block uid to update in place." },
+          order: { type: ["integer", "string"], description: "Insert order for new block (non-negative integer, 'first', or 'last'; default 'last')." }
+        },
+        additionalProperties: false
+      },
+      async execute({ spec, parent_uid, block_uid, order = "last" } = {}, context) {
+        const hasParent = typeof parent_uid === "string" && parent_uid.trim() !== "";
+        const hasBlock = typeof block_uid === "string" && block_uid.trim() !== "";
+        if (!hasParent && !hasBlock) {
+          return { ok: false, error: "Either parent_uid or block_uid is required." };
+        }
+        if (hasParent && hasBlock) {
+          return { ok: false, error: "Specify either parent_uid or block_uid, not both." };
+        }
+        const defaults = getDefaults?.() || { range: "30d", kind: "spark" };
+        const parsed = parseChartMacro(normalizeSpecInput(spec), defaults);
+        if (!parsed.ok) return { ok: false, error: parsed.error };
+        if (parsed.empty) return { ok: false, error: "Chart spec has no attribute name." };
+        const body = serializeSpec(parsed.spec);
+        const macro = `{{plot: ${body}}}`;
+        const userUid = typeof context?.tokenUserUid === "string" && context.tokenUserUid.trim() ? context.tokenUserUid.trim() : void 0;
+        if (hasBlock) {
+          const targetUid = block_uid.trim();
+          const existing = pullEntity(roam, "[:block/uid :block/string :node/title]", [":block/uid", targetUid]);
+          if (!existing?.[":block/uid"]) {
+            return { ok: false, error: `Block "${targetUid}" not found.` };
+          }
+          if (existing[":node/title"] != null || typeof existing[":block/string"] !== "string") {
+            return { ok: false, error: `Target "${targetUid}" is a page, not a block.` };
+          }
+          const currentString = existing[":block/string"];
+          if (currentString.trimStart().startsWith("BT_attr")) {
+            return { ok: false, error: `Refused to overwrite BT_attr block "${targetUid}".` };
+          }
+          let nextString;
+          if (findMacros(currentString).length > 0) {
+            nextString = replaceMacro(currentString, 0, body);
+          } else if (currentString.trim() === "") {
+            nextString = macro;
+          } else {
+            return {
+              ok: false,
+              error: `Refused to overwrite non-chart block "${targetUid}". Target an existing plot block, an empty block, or pass parent_uid to create a new block.`
+            };
+          }
+          await roam.data.block.update({
+            block: { uid: targetUid, string: nextString, ...userUid ? { "user-uid": userUid } : {} }
+          });
+          return { ok: true, action: "updated", uid: targetUid, macro, blockString: nextString };
+        }
+        if (!isValidOrder(order)) {
+          return { ok: false, error: `Invalid order "${order}". Use a non-negative integer, "first", or "last".` };
+        }
+        const targetParent = parent_uid.trim();
+        const parentExists = pullEntity(roam, "[:block/uid]", [":block/uid", targetParent]);
+        if (!parentExists?.[":block/uid"]) {
+          return { ok: false, error: `Parent "${targetParent}" not found.` };
+        }
+        const newUid = roam.util.generateUID();
+        await roam.data.block.create({
+          location: { "parent-uid": targetParent, order },
+          block: { uid: newUid, string: macro, ...userUid ? { "user-uid": userUid } : {} }
+        });
+        return { ok: true, action: "created", uid: newUid, parentUid: targetParent, macro };
+      }
+    }
+  ];
+  return {
+    name: "Attribute Charts",
+    version,
+    description: "Query numeric attribute series across daily notes and manage plot chart blocks.",
+    group: "Charts",
+    tools
+  };
+}
+function installAttrChartsExtensionTools(win, registration) {
+  if (!win) return () => {
+  };
+  const registry = win.RoamExtensionTools = win.RoamExtensionTools || {};
+  registry[EXTENSION_TOOLS_KEY] = registration;
+  return () => {
+    if (win.RoamExtensionTools?.[EXTENSION_TOOLS_KEY] === registration) {
+      delete win.RoamExtensionTools[EXTENSION_TOOLS_KEY];
+    }
+  };
+}
+
 // src/lifecycle.js
 function isPromiseLike(value) {
   return value != null && typeof value.then === "function";
@@ -209,35 +784,6 @@ function createComments({ q, addComment, ttlMs = 6e4, now = Date.now }) {
     return result;
   }
   return { load, add, invalidate, clear };
-}
-
-// src/data/dates.js
-function localMidnight(date) {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
-}
-function dailyUidToDate(uid) {
-  if (typeof uid !== "string") return null;
-  const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec(uid);
-  if (!m) return null;
-  const month = Number(m[1]);
-  const day = Number(m[2]);
-  const year = Number(m[3]);
-  const date = new Date(year, month - 1, day);
-  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) {
-    return null;
-  }
-  return date;
-}
-function dateKey(date) {
-  const y = String(date.getFullYear()).padStart(4, "0");
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-function rangeStart(range, now = /* @__PURE__ */ new Date()) {
-  if (!range || range.kind === "all") return null;
-  const days = Math.max(1, Math.trunc(range.days));
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
 }
 
 // src/data/values.js
@@ -556,315 +1102,6 @@ function createLoader({ q, pageTitleToDate, now = () => /* @__PURE__ */ new Date
       cache.clear();
     }
   };
-}
-
-// src/data/syntax.js
-var MACRO_START_SOURCE = "\\{\\{\\s*(?:\\[\\[plot\\]\\]|plot)\\s*(?::|\\}\\})";
-var RANGE_PRESETS = ["7d", "30d", "90d", "6m", "1y", "all"];
-var KINDS = /* @__PURE__ */ new Set(["spark", "line", "area", "bar", "dots"]);
-var RANGE_UNIT_DAYS = { d: 1, w: 7, m: 30, y: 365 };
-var MAX_SERIES = 4;
-function findMacros(blockString) {
-  if (typeof blockString !== "string") return [];
-  const re = new RegExp(MACRO_START_SOURCE, "gi");
-  const out = [];
-  let m;
-  while ((m = re.exec(blockString)) !== null) {
-    const start = m.index;
-    const afterStart = start + m[0].length;
-    if (m[0].endsWith("}}")) {
-      out.push({ start, end: afterStart, body: "" });
-      continue;
-    }
-    let i = afterStart;
-    let bracketDepth = 0;
-    let end = -1;
-    while (i < blockString.length) {
-      if (blockString.startsWith("[[", i)) {
-        bracketDepth += 1;
-        i += 2;
-      } else if (bracketDepth > 0 && blockString.startsWith("]]", i)) {
-        bracketDepth -= 1;
-        i += 2;
-      } else if (bracketDepth === 0 && blockString.startsWith("}}", i)) {
-        end = i + 2;
-        break;
-      } else {
-        i += 1;
-      }
-    }
-    if (end !== -1) {
-      out.push({ start, end, body: blockString.slice(afterStart, end - 2).trim() });
-      re.lastIndex = end;
-    }
-  }
-  return out;
-}
-function parseRangeToken(text) {
-  if (typeof text !== "string") return null;
-  const lower = text.toLowerCase();
-  if (lower === "all") return { kind: "all" };
-  const m = /^([1-9]\d*)([dwmy])$/.exec(lower);
-  if (!m) return null;
-  return { kind: "days", days: Number(m[1]) * RANGE_UNIT_DAYS[m[2]] };
-}
-var PRESET_DAYS = /* @__PURE__ */ new Map();
-for (const token of RANGE_PRESETS) {
-  const parsed = parseRangeToken(token);
-  if (parsed?.kind === "days") PRESET_DAYS.set(parsed.days, token);
-}
-function tokenize(body) {
-  const tokens = [];
-  let i = 0;
-  while (i < body.length) {
-    while (i < body.length && /\s/.test(body[i])) i += 1;
-    if (i >= body.length) break;
-    if (body[i] === ",") {
-      tokens.push({ type: "comma", raw: "," });
-      i += 1;
-      continue;
-    }
-    if (body.startsWith("[[", i)) {
-      const start2 = i;
-      i += 2;
-      let depth = 1;
-      while (i < body.length && depth > 0) {
-        if (body.startsWith("[[", i)) {
-          depth += 1;
-          i += 2;
-        } else if (body.startsWith("]]", i)) {
-          depth -= 1;
-          i += 2;
-        } else {
-          i += 1;
-        }
-      }
-      if (depth !== 0) return { error: 'unclosed "[["' };
-      const value2 = body.slice(start2 + 2, i - 2);
-      const hasColon2 = body.startsWith("::", i);
-      if (hasColon2) i += 2;
-      tokens.push({ type: "ref", value: value2, hasColon: hasColon2, raw: body.slice(start2, i) });
-      continue;
-    }
-    const start = i;
-    while (i < body.length && !/\s/.test(body[i]) && body[i] !== "," && !body.startsWith("[[", i)) {
-      i += 1;
-    }
-    const raw = body.slice(start, i);
-    const hasColon = raw.endsWith("::");
-    const value = hasColon ? raw.slice(0, -2) : raw;
-    tokens.push({ type: "word", value, hasColon, raw });
-  }
-  return { tokens };
-}
-function isOptionStart(tokens, idx) {
-  const tok = tokens[idx];
-  if (!tok || tok.type !== "word" || tok.hasColon) return false;
-  const lower = tok.raw.toLowerCase();
-  if (parseRangeToken(lower) || KINDS.has(lower)) return true;
-  if (lower === "stats" || lower === "num" || lower === "avg" || lower === "pages" || lower === "scale") {
-    return true;
-  }
-  const next = tokens[idx + 1];
-  if (lower === "last" && next?.type === "word" && !next.hasColon && parseRangeToken(next.raw)) {
-    return true;
-  }
-  if (lower === "in" && next?.type === "ref") return true;
-  return false;
-}
-function resolveDefaultRange(rangeDefault) {
-  if (rangeDefault && typeof rangeDefault === "object") return rangeDefault;
-  return parseRangeToken(rangeDefault ?? "30d") ?? { kind: "days", days: 30 };
-}
-function resolveDefaultKind(kindDefault) {
-  const lower = typeof kindDefault === "string" ? kindDefault.toLowerCase() : "spark";
-  return KINDS.has(lower) ? lower : "spark";
-}
-function parsePositiveInt(tok) {
-  if (!tok || tok.type !== "word" || tok.hasColon) return null;
-  if (!/^[1-9]\d*$/.test(tok.raw)) return null;
-  return Number(tok.raw);
-}
-function defaultSpec(defaults, attrs = []) {
-  return {
-    attrs,
-    range: resolveDefaultRange(defaults?.range),
-    kind: resolveDefaultKind(defaults?.kind),
-    num: 1,
-    avg: null,
-    pages: "daily",
-    inPrefix: null,
-    stats: false,
-    scale: null
-  };
-}
-function parseChartMacro(blockString, defaults = { range: "30d", kind: "spark" }) {
-  const found = findMacros(blockString)[0];
-  if (!found) {
-    return { ok: false, error: "missing {{plot: ...}} macro", raw: String(blockString ?? "") };
-  }
-  const raw = blockString.slice(found.start, found.end);
-  const fail = (error) => ({ ok: false, error, raw });
-  const { body } = found;
-  if (!body) return { ok: true, empty: true, spec: defaultSpec(defaults) };
-  const lexed = tokenize(body);
-  if (lexed.error) return fail(lexed.error);
-  const { tokens } = lexed;
-  const attrs = [];
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    if (tok.type === "comma") return fail("empty attribute name");
-    if (tok.type === "ref") {
-      const name = tok.value.trim();
-      if (!name) return fail("empty attribute name");
-      attrs.push(name);
-      i += 1;
-    } else {
-      if (isOptionStart(tokens, i) || /\d/.test(tok.raw)) {
-        if (attrs.length === 0) {
-          return fail(isOptionStart(tokens, i) ? "missing attribute name" : `unknown option "${tok.raw}"`);
-        }
-        return fail("empty attribute name");
-      }
-      const words = [];
-      while (i < tokens.length && tokens[i].type === "word") {
-        if (words.length > 0 && (isOptionStart(tokens, i) || /\d/.test(tokens[i].raw))) break;
-        const w = tokens[i];
-        words.push(w.value);
-        i += 1;
-        if (w.hasColon) break;
-      }
-      const name = words.join(" ").trim();
-      if (!name) return fail("empty attribute name");
-      attrs.push(name);
-    }
-    if (i < tokens.length && tokens[i].type === "comma") {
-      i += 1;
-      if (i >= tokens.length) return fail("empty attribute name");
-      continue;
-    }
-    break;
-  }
-  if (attrs.length === 0) return fail("missing attribute name");
-  if (attrs.length > MAX_SERIES) return fail(`at most ${MAX_SERIES} series allowed`);
-  const spec = defaultSpec(defaults, attrs);
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    if (tok.type !== "word" || tok.hasColon) return fail(`unknown option "${tok.raw}"`);
-    const lower = tok.raw.toLowerCase();
-    if (lower === "last") {
-      const next = tokens[i + 1];
-      const range2 = next?.type === "word" && !next.hasColon ? parseRangeToken(next.raw) : null;
-      if (!range2) return fail('expected range after "last"');
-      spec.range = range2;
-      i += 2;
-      continue;
-    }
-    const range = parseRangeToken(lower);
-    if (range) {
-      spec.range = range;
-      i += 1;
-      continue;
-    }
-    if (KINDS.has(lower)) {
-      spec.kind = lower;
-      i += 1;
-      continue;
-    }
-    if (lower === "stats") {
-      spec.stats = true;
-      i += 1;
-      continue;
-    }
-    if (lower === "num") {
-      const n = parsePositiveInt(tokens[i + 1]);
-      if (n === null) return fail(`invalid num value "${tokens[i + 1]?.raw ?? ""}"`);
-      spec.num = n;
-      i += 2;
-      continue;
-    }
-    if (lower === "avg") {
-      const n = parsePositiveInt(tokens[i + 1]);
-      if (n === null) return fail(`invalid avg value "${tokens[i + 1]?.raw ?? ""}"`);
-      spec.avg = n;
-      i += 2;
-      continue;
-    }
-    if (lower === "pages") {
-      const next = tokens[i + 1];
-      const val = next?.type === "word" && !next.hasColon ? next.raw.toLowerCase() : null;
-      if (val !== "daily" && val !== "all") {
-        return fail(`invalid pages option "${next?.raw ?? ""}"`);
-      }
-      spec.pages = val;
-      i += 2;
-      continue;
-    }
-    if (lower === "in") {
-      const next = tokens[i + 1];
-      if (!next || next.type !== "ref" || next.hasColon || !next.value) {
-        return fail('expected [[Prefix]] after "in"');
-      }
-      spec.inPrefix = next.value;
-      i += 2;
-      continue;
-    }
-    if (lower === "scale") {
-      const next = tokens[i + 1];
-      const val = next?.type === "word" && !next.hasColon ? next.raw.toLowerCase() : null;
-      if (val !== "own" && val !== "shared") {
-        return fail(`invalid scale option "${next?.raw ?? ""}"`);
-      }
-      spec.scale = val;
-      i += 2;
-      continue;
-    }
-    return fail(`unknown option "${tok.raw}"`);
-  }
-  if (spec.inPrefix !== null) spec.pages = "all";
-  return { ok: true, spec };
-}
-function canWriteBare(name) {
-  if (!name || typeof name !== "string") return false;
-  const parsed = parseChartMacro(`{{plot: ${name} 30d spark}}`);
-  if (!parsed.ok || parsed.empty) return false;
-  const s = parsed.spec;
-  return s.attrs.length === 1 && s.attrs[0] === name && s.range.kind === "days" && s.range.days === 30 && s.kind === "spark" && s.num === 1 && s.avg === null && s.pages === "daily" && s.inPrefix === null && s.stats === false && s.scale === null;
-}
-function formatAttr(name) {
-  return canWriteBare(name) ? name : `[[${name}]]`;
-}
-function serializeRange(range) {
-  const r = resolveDefaultRange(range);
-  if (r.kind === "all") return "all";
-  return PRESET_DAYS.get(r.days) ?? `${r.days}d`;
-}
-function serializeSpec(spec) {
-  const parts = [];
-  if (Array.isArray(spec.attrs) && spec.attrs.length > 0) {
-    parts.push(spec.attrs.map(formatAttr).join(", "));
-  }
-  parts.push(serializeRange(spec.range));
-  parts.push(resolveDefaultKind(spec.kind));
-  if (spec.num > 1) parts.push(`num ${spec.num}`);
-  if (spec.avg != null && spec.avg > 0) parts.push(`avg ${spec.avg}`);
-  if (spec.inPrefix) {
-    parts.push(`in [[${spec.inPrefix}]]`);
-  } else if (spec.pages === "all") {
-    parts.push("pages all");
-  }
-  if (spec.stats) parts.push("stats");
-  if (spec.scale === "own" || spec.scale === "shared") parts.push(`scale ${spec.scale}`);
-  return parts.join(" ");
-}
-function replaceMacro(blockString, index, body) {
-  if (typeof blockString !== "string" || !Number.isInteger(index) || index < 0) return null;
-  const target = findMacros(blockString)[index];
-  if (!target) return null;
-  const trimmed = String(body ?? "").trim();
-  const replacement = trimmed ? `{{plot: ${trimmed}}}` : "{{plot}}";
-  return blockString.slice(0, target.start) + replacement + blockString.slice(target.end);
 }
 
 // src/chart/popover.js
@@ -2575,6 +2812,16 @@ async function onload({ extensionAPI }) {
       label: COMMAND_LABEL,
       callback: () => mount.refreshAll()
     });
+    if (typeof globalThis.window !== "undefined") {
+      const reg = createAttrChartsExtensionTools({
+        roam,
+        q,
+        loader,
+        getDefaults: () => getChartDefaults(extensionAPI),
+        version: VERSION
+      });
+      lifecycle.add(installAttrChartsExtensionTools(globalThis.window, reg));
+    }
     globalThis[VERSION_FLAG] = VERSION;
     lifecycle.add(() => {
       delete globalThis[VERSION_FLAG];
