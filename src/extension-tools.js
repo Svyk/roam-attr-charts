@@ -240,8 +240,22 @@ export function createAttrChartsExtensionTools({ roam, q, loader, getDefaults, v
   return {
     name: "Attribute Charts",
     version,
-    description: "Query numeric attribute series across daily notes and manage plot chart blocks.",
+    description: "Charts numeric Name:: attribute values from daily pages (weight, HRV, sleep) as {{plot}} blocks, and reads those series with summary stats.",
     group: "Charts",
+    guide: "Reads numbers from `Name:: value` blocks on daily pages and draws {{plot: SPEC}} charts. SPEC grammar: `ATTR[, ATTR...] [RANGE] [KIND] [OPTIONS]`. Up to 4 attribute names, case sensitive (weight and Weight differ); write [[Name]] when a name holds digits or an option word. RANGE: Nd, Nw, Nm, Ny or all, optionally after `last` (default 30d). KIND: spark, line, area, bar or dots (default spark). OPTIONS: num N (Nth number in the value), avg N (N-point trailing mean), stats, pages all (non-daily pages too), in [[Prefix]], scale own|shared. Example: `HRV, RHR 90d line avg 7 stats`. Call ac_list_charts to find existing charts, ac_query_series to answer questions with values and stats, ac_insert_chart to create (parent_uid) or update (block_uid) a chart. No tool lists attribute names: search blocks for `Name::` if unsure. Never hand-write {{plot}} blocks; ac_insert_chart validates the spec.",
+    keywords: [
+      "chart", "charts", "plot", "graph", "trend", "series", "sparkline", "attribute", "metrics", "weight", "hrv", "sleep",
+      "spark", "line", "area", "bar", "dots", "line chart", "bar chart", "moving average", "stats", "daily notes",
+    ],
+    examples: [
+      "show me a chart of my weight attribute",
+      "graph my sleep for the past month",
+      "how has my HRV trended over the last 3 months",
+      "add a line chart of HRV and RHR for 90 days with a 7-day average",
+      "what was my average weight over the last 2 weeks",
+      "list the charts on this page",
+      "change this chart to a bar chart",
+    ],
     tools,
   };
 }

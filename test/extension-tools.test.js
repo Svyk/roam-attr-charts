@@ -99,3 +99,46 @@ test("Attribute Charts extension tools list, query series, validate and write ch
   remove();
   assert.equal(win.RoamExtensionTools[EXTENSION_TOOLS_KEY], undefined);
 });
+
+test("registration carries Tool Hub v0.5.0 metadata within limits", () => {
+  const reg = createAttrChartsExtensionTools({});
+  assert.equal(typeof reg.description, "string");
+  assert.ok(reg.description.length > 0 && reg.description.length <= 220, `description is ${reg.description.length} chars`);
+  assert.equal(typeof reg.guide, "string");
+  assert.ok(reg.guide.length > 0 && reg.guide.length <= 900, `guide is ${reg.guide.length} chars`);
+  assert.ok(Array.isArray(reg.keywords) && reg.keywords.length > 0 && reg.keywords.length <= 24);
+  for (const k of reg.keywords) {
+    assert.equal(typeof k, "string");
+    assert.ok(k.length > 0 && k.length <= 48, k);
+    assert.equal(k, k.toLowerCase(), k);
+  }
+  assert.equal(new Set(reg.keywords).size, reg.keywords.length);
+  assert.ok(Array.isArray(reg.examples) && reg.examples.length > 0 && reg.examples.length <= 12);
+  for (const e of reg.examples) {
+    assert.equal(typeof e, "string");
+    assert.ok(e.length > 0 && e.length <= 120, e);
+  }
+  for (const tool of reg.tools) assert.ok(reg.guide.includes(tool.name), `guide names ${tool.name}`);
+});
+
+test("guide's spec grammar matches the parser", async () => {
+  const { parseChartMacro, RANGE_PRESETS } = await import("../src/data/syntax.js");
+  const { guide } = createAttrChartsExtensionTools({});
+  const example = /Example: `([^`]+)`/.exec(guide)?.[1];
+  assert.ok(example, "guide has an example spec");
+  const parsed = parseChartMacro(`{{plot: ${example}}}`);
+  assert.equal(parsed.ok, true, parsed.error);
+  assert.deepEqual(parsed.spec.attrs, ["HRV", "RHR"]);
+  assert.equal(parsed.spec.kind, "line");
+  assert.equal(parsed.spec.avg, 7);
+  assert.equal(parsed.spec.stats, true);
+  for (const kind of ["spark", "line", "area", "bar", "dots"]) {
+    assert.ok(guide.includes(kind), kind);
+    assert.equal(parseChartMacro(`{{plot: HRV ${kind}}}`).spec.kind, kind);
+  }
+  for (const opt of ["last 90d", "12w", "6m", "1y", "all", "num 2", "avg 7", "stats", "pages all", "in [[Health]]", "scale own", "scale shared"]) {
+    assert.equal(parseChartMacro(`{{plot: HRV ${opt}}}`).ok, true, opt);
+  }
+  assert.ok(RANGE_PRESETS.includes("30d"));
+  assert.equal(parseChartMacro("{{plot: [[Day strain]] 12w bar}}").spec.attrs[0], "Day strain");
+});
